@@ -13,6 +13,7 @@ from yandex_credentials import configured_credentials
 MAX_FILE_SIZE = 10_000_000
 MAX_PAGES = 200
 MAX_IMAGE_PIXELS = 20_000_000
+SUBMIT_TIMEOUT = 120
 OCR_URL = 'https://ai.api.cloud.yandex.net/ocr/v1/'
 OPERATION_URL = 'https://operation.api.cloud.yandex.net/operations/'
 
@@ -44,7 +45,7 @@ class VisionOCR:
             raise ValueError('Для --yandex-fallback настройте учётные данные Vision OCR')
         return cls(*credentials)
 
-    def request(self, url, body=None, timeout=30):
+    def request(self, url, *, stage, body=None, timeout=30):
         request = Request(url, data=body, headers=self.headers)
         try:
             with urlopen(request, timeout=timeout) as response:
@@ -52,11 +53,19 @@ class VisionOCR:
         except HTTPError as error:
             status = error.code
             error.close()
+            message = f'Vision OCR — {stage}: HTTP {status}'
             if status in (400, 413, 415, 422):
-                raise YandexRejected(f'Vision OCR отклонил файл (HTTP {status})') from None
-            raise YandexUnavailable(f'Vision OCR вернул HTTP {status}') from None
-        except (URLError, OSError, UnicodeError):
-            raise YandexUnavailable('Не удалось получить ответ Vision OCR') from None
+                raise YandexRejected(message) from None
+            raise YandexUnavailable(message) from None
+        except (OSError, UnicodeError) as error:
+            cause = error.reason if isinstance(error, URLError) else error
+            detail = str(cause)
+            for secret in (self.headers['Authorization'].removeprefix('Api-Key '), self.headers['x-folder-id']):
+                if secret:
+                    detail = detail.replace(secret, '[скрыто]')
+            detail = ' '.join(detail.split())[:300]
+            raise YandexUnavailable(f'Vision OCR — {stage} (тайм-аут {timeout:g} с): '
+                                    f'{type(cause).__name__}: {detail}') from None
 
     def recognize(self, content, mime_type, page_count, languages, model='page', *,
                   operation_id=None, on_operation=None, before_submit=None):
@@ -75,11 +84,13 @@ class VisionOCR:
             elif page_count == 1:
                 if before_submit is not None:
                     before_submit()
-                rows = [json.loads(self.request(OCR_URL + 'recognizeText', body))]
+                rows = [json.loads(self.request(OCR_URL + 'recognizeText', stage='отправка recognizeText',
+                                                body=body, timeout=SUBMIT_TIMEOUT))]
             else:
                 if before_submit is not None:
                     before_submit()
-                operation = json.loads(self.request(OCR_URL + 'recognizeTextAsync', body))
+                operation = json.loads(self.request(OCR_URL + 'recognizeTextAsync', stage='отправка recognizeTextAsync',
+                                                    body=body, timeout=SUBMIT_TIMEOUT))
                 if on_operation is not None and isinstance(operation.get('id'), str):
                     on_operation(operation['id'])
                 rows = self.get_pages(operation)
@@ -113,11 +124,13 @@ class VisionOCR:
             if remaining <= 0:
                 raise YandexUnavailable('Истекло время ожидания Vision OCR')
             time.sleep(min(2, remaining))
-            operation = json.loads(self.request(status_url, timeout=min(30, remaining)))
+            operation = json.loads(self.request(status_url, stage='проверка статуса операции',
+                                                timeout=min(30, remaining)))
             if operation.get('error'):
                 error_code = operation['error'].get('code')
                 if error_code in (3, 9):
                     raise YandexRejected('Vision OCR не смог распознать PDF')
                 raise YandexUnavailable(f'Ошибка операции Vision OCR (код {error_code})')
         url = OCR_URL + 'getRecognition?' + urlencode({'operationId': operation_id})
-        return [json.loads(line) for line in self.request(url).splitlines() if line.strip()]
+        return [json.loads(line) for line in self.request(url, stage='получение результата').splitlines()
+                if line.strip()]

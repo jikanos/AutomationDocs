@@ -332,6 +332,8 @@ def process_source(db, root, source, metadata, recognize, font, cloud=None, tabl
                 if isinstance(error, SourceChanged):
                     raise
                 attempt.update(status='temporary_error', filename=path.name, reason=str(error))
+                if isinstance(error, worker.YandexUnavailable):
+                    attempt['model'] = model
                 break
             relative = (destination / subdirectory).relative_to(directory)
             artifacts.append(dict(source_filename=manifest['source'], source_sha256=expected_sha,
@@ -377,8 +379,8 @@ def run_source(db, root, source, metadata, recognize, font, cloud=None):
     return status
 
 
-def run_cloud_queue(db, root, sources, metadata, recognize, font, client, restart=False):
-    batch = CloudBatch(client)
+def run_cloud_queue(db, root, sources, metadata, recognize, font, client, restart=False, limit=CLOUD_BATCH_LIMIT):
+    batch = CloudBatch(client, limit)
     outcomes = []
     for source in sources:
         if not batch.remaining:
@@ -407,13 +409,14 @@ def main():
     parser.add_argument("--database", required=True)
     parser.add_argument("--tessdata", type=Path, required=True)
     parser.add_argument("--limit", type=int, default=1)
+    parser.add_argument("--total-limit", type=int, help="общий лимит материалов за один запуск")
     parser.add_argument("--source-id", type=int)
     parser.add_argument("--rerun", action="store_true", help="явно повторить OCR выбранного source")
     parser.add_argument("--yandex-fallback", action="store_true",
                         help="после локальной очереди передать до 10 проблемных файлов в Vision OCR")
     parser.add_argument("--check-archive", action="store_true", help="проверить доступ к архиву и завершить запуск")
     args = parser.parse_args()
-    if args.limit < 1 or (args.rerun and args.source_id is None):
+    if args.limit < 1 or (args.total_limit is not None and args.total_limit < 1) or (args.rerun and args.source_id is None):
         parser.error("Лимит должен быть положительным. Для --rerun нужен --source-id.")
     try:
         root = args.archive_root.resolve()
@@ -439,7 +442,8 @@ def main():
     try:
         with MongoClient(uri, serverSelectionTimeoutMS=8000, appname="AutomationDocs OCR Worker") as client:
             db = client[args.database]
-            sources = eligible_sources(db.sources, args.source_id, args.rerun, args.limit)
+            local_limit = min(args.limit, args.total_limit) if args.total_limit is not None else args.limit
+            sources = eligible_sources(db.sources, args.source_id, args.rerun, local_limit)
             print(f"Выбрано материалов: {len(sources)}")
             queue_enabled = cloud is not None and args.source_id is None
             if not sources and not queue_enabled:
@@ -460,9 +464,15 @@ def main():
                     if local_pending:
                         print('В локальной очереди ещё есть материалы. Очередь Яндекса отложена.')
                     else:
-                        pending = eligible_sources(db.sources, None, False, CLOUD_BATCH_LIMIT, cloud_queue=True)
-                        print(f'Выбрано проблемных материалов: {len(pending)}')
-                        outcomes.extend(run_cloud_queue(db, root, pending, metadata, recognize, font, cloud))
+                        limit = CLOUD_BATCH_LIMIT if args.total_limit is None else min(
+                            CLOUD_BATCH_LIMIT, args.total_limit - len(sources))
+                        if limit:
+                            pending = eligible_sources(db.sources, None, False, limit, cloud_queue=True)
+                            print(f'Выбрано проблемных материалов: {len(pending)}')
+                            outcomes.extend(run_cloud_queue(db, root, pending, metadata, recognize, font, cloud,
+                                                            limit=limit))
+                        else:
+                            print('Достигнут общий лимит материалов. Очередь Яндекса отложена.')
                     print('Итог запуска:', json.dumps(Counter(outcomes), ensure_ascii=False))
                 return 0 if all(status == "succeeded" for status in outcomes) else 2
     except PyMongoError as error:
