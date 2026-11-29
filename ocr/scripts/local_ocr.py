@@ -354,16 +354,22 @@ def is_blank_cloud_scan(image):
             and sum(histogram[:240]) * 10_000 <= pixels)
 
 
-def cloud_page(annotation, image, model):
+def cloud_text_and_lines(annotation):
     lines = [line for block in annotation.get('blocks', []) for line in block.get('lines', [])]
     text = annotation.get('fullText') or annotation.get('full_text') or '\n'.join(
         line.get('text', '') or ' '.join(word['text'] for word in line.get('words', [])) for line in lines
     )
-    text = text.strip()
+    return text.strip(), lines
+
+
+def cloud_page(annotation, image, model, *, allow_empty=False):
+    text, lines = cloud_text_and_lines(annotation)
     details = dict(method='ocr', engine='Yandex Vision OCR', model=model, text=text, rotation_clockwise=0)
     if model == 'table':
         details['tables'] = annotation.get('tables', [])
     if not text:
+        if allow_empty:
+            return [], dict(details, method='ocr_no_text')
         if is_blank_cloud_scan(image):
             return [], dict(details, method='blank', text='')
         raise CloudRecognitionFailed('Vision OCR не нашёл читаемый текст на непустой странице')
@@ -473,6 +479,7 @@ def build_cloud_result(source, staging, metadata, font, cloud, local_error, expe
             else:
                 payload, mime_type = cloud_image_input(original, count)
             annotations = cloud.recognize(payload, mime_type, count, languages, model=model)
+            allow_empty = any(cloud_text_and_lines(annotation)[0] for annotation in annotations)
             if response_directory is not None:
                 response_directory.mkdir(exist_ok=True)
                 write_diagnostic(response_directory / 'yandex-response.json', annotations)
@@ -483,7 +490,7 @@ def build_cloud_result(source, staging, metadata, font, cloud, local_error, expe
                     image, dpi = render_scan(original[index])
                 else:
                     image, dpi = read_image_frame(original, index), DPI
-                words, details = cloud_page(annotation, image, model)
+                words, details = cloud_page(annotation, image, model, allow_empty=allow_empty)
                 image, words = orient_cloud_page(annotation, image, words, details)
                 try:
                     add_scan_page(output, image, dpi, words, font)
