@@ -380,6 +380,57 @@ def cloud_page(annotation, image, model):
     return words, details
 
 
+def rotate_ocr_point(x, y, width, height, clockwise):
+    if clockwise == 90:
+        return height - y, x
+    if clockwise == 180:
+        return width - x, height - y
+    if clockwise == 270:
+        return y, width - x
+    return x, y
+
+
+def rotate_ocr_box(item, width, height, clockwise):
+    field = 'boundingBox' if 'boundingBox' in item else 'bounding_box'
+    box = item.get(field)
+    if not box or not box.get('vertices'):
+        return item
+    vertices = []
+    for vertex in box['vertices']:
+        x, y = rotate_ocr_point(int(vertex.get('x', 0)), int(vertex.get('y', 0)), width, height, clockwise)
+        vertices.append(dict(vertex, x=str(x), y=str(y)))
+    return dict(item, **{field: dict(box, vertices=vertices)})
+
+
+def orient_cloud_page(annotation, image, words, details):
+    clockwise = {'ANGLE_0': 0, 'ANGLE_90': 270, 'ANGLE_180': 180, 'ANGLE_270': 90}[
+        annotation.get('rotate') or 'ANGLE_0']
+    details['rotation_clockwise'] = clockwise
+    if clockwise:
+        operation = {90: Image.Transpose.ROTATE_270, 180: Image.Transpose.ROTATE_180,
+                     270: Image.Transpose.ROTATE_90}[clockwise]
+        rotated = []
+        for word, (x, y, width, height), confidence in words:
+            x0, y0 = rotate_ocr_point(x, y, *image.size, clockwise)
+            x1, y1 = rotate_ocr_point(x + width, y + height, *image.size, clockwise)
+            rotated.append((word, (min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0)), confidence))
+        image, words = image.transpose(operation), rotated
+
+    if details.get('tables'):
+        width, height = int(annotation['width']), int(annotation['height'])
+        if clockwise:
+            tables = []
+            for table in details['tables']:
+                result = rotate_ocr_box(table, width, height, clockwise)
+                if 'cells' in table:
+                    result = dict(result, cells=[rotate_ocr_box(cell, width, height, clockwise)
+                                                for cell in table['cells']])
+                tables.append(result)
+            details['tables'] = tables
+        details['width'], details['height'] = (height, width) if clockwise in (90, 270) else (width, height)
+    return image, words
+
+
 def build_cloud_result(source, staging, metadata, font, cloud, local_error, expected_sha=None,
                        response_directory=None, model='page'):
     digest = local_error.details['source_sha256']
@@ -425,6 +476,7 @@ def build_cloud_result(source, staging, metadata, font, cloud, local_error, expe
                 else:
                     image, dpi = read_image_frame(original, index), DPI
                 words, details = cloud_page(annotation, image, model)
+                image, words = orient_cloud_page(annotation, image, words, details)
                 try:
                     add_scan_page(output, image, dpi, words, font)
                 except ReviewRequired as error:
