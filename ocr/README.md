@@ -10,7 +10,7 @@ OCR Worker распознаёт материалы Приёмщика локал
 
    ```powershell
    py -3.14 -m venv .venv
-   & .\.venv\Scripts\python.exe -m pip install -r requirements-atlas.txt
+   & .\.venv\Scripts\python.exe -m pip install -r .\scripts\requirements-atlas.txt
    ```
 
 2. Скачайте файлы `rus.traineddata`, `eng.traineddata` и `osd.traineddata` из [официального набора tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast/tree/4.1.0). Поместите их в выбранную папку. Её путь передаётся через `--tessdata`.
