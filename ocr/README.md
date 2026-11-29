@@ -2,7 +2,7 @@
 
 OCR Worker распознаёт материалы Приёмщика локально с **Tesseract `tessdata_fast`**. Он извлекает пригодный встроенный текст PDF, исправляет поворот и небольшой перекос сканов и создаёт PDF с невидимым текстовым слоем и постраничный JSON. Оригинал открывается для чтения, его SHA‑256 сверяется с данными Приёмщика. Поддерживаются PDF, PNG, JPEG, BMP и TIFF.
 
-`atlas_ocr.py` выбирает материалы из MongoDB Atlas и регистрирует результат. `local_ocr.py` обрабатывает указанные файлы напрямую. Для запуска по расписанию есть [шаблон инструкции агента](AGENT_BOOTSTRAP.md). Структура записей описана в [DATABASE.md](DATABASE.md).
+[`atlas_ocr.py`](scripts/atlas_ocr.py) выбирает материалы из MongoDB Atlas и регистрирует результат. [`local_ocr.py`](scripts/local_ocr.py) обрабатывает указанные файлы напрямую. Для запуска по расписанию есть [шаблон инструкции агента](AGENT_BOOTSTRAP.md). Структура записей описана в [DATABASE.md](DATABASE.md).
 
 ## Установка на Windows
 
@@ -14,21 +14,21 @@ OCR Worker распознаёт материалы Приёмщика локал
    ```
 
 2. Скачайте файлы `rus.traineddata`, `eng.traineddata` и `osd.traineddata` из [официального набора tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast/tree/4.1.0). Поместите их в выбранную папку. Её путь передаётся через `--tessdata`.
-3. В MongoDB Atlas предоставьте пользователю Worker права `readWrite` на `sources` и `ocr_data` в выбранной базе. Рабочему компьютеру нужен сетевой доступ к Atlas. Для шифрованного хранения под текущим пользователем Windows запустите `Save Atlas connection.cmd`, вставьте шаблон подключения Atlas с заполнителями `<db_username>` и `<db_password>`, затем введите имя пользователя базы и пароль в скрытом поле. В среде запуска с собственным хранилищем секретов можно передать URI через `OCR_MONGODB_URI`.
+3. В MongoDB Atlas предоставьте пользователю Worker права `readWrite` на `sources` и `ocr_data` в выбранной базе. Рабочему компьютеру нужен сетевой доступ к Atlas. Для шифрованного хранения под текущим пользователем Windows запустите [`Save Atlas connection.cmd`](scripts/Save%20Atlas%20connection.cmd), вставьте шаблон подключения Atlas с заполнителями `<db_username>` и `<db_password>`, затем введите имя пользователя базы и пароль в скрытом поле. В среде запуска с собственным хранилищем секретов можно передать URI через `OCR_MONGODB_URI`.
 
 ## Запуск с Atlas
 
 Замените заполнители значениями из конфигурации экземпляра агента. Для первого прогона удобно взять один материал.
 
 ```powershell
-& .\.venv\Scripts\python.exe -B -u .\atlas_ocr.py `
+& .\.venv\Scripts\python.exe -B -u .\scripts\atlas_ocr.py `
   --archive-root '<ARCHIVE_ROOT>' `
   --database '<DATABASE_NAME>' `
   --tessdata '<TESSDATA_PATH>' `
   --limit 1
 ```
 
-Укажите `--source-id <SOURCE_ID>`, чтобы ограничить выборку одним материалом. Добавьте `--rerun` для явного повторного прогона этого материала. Для обработки файла напрямую можно запустить `local_ocr.py '<INPUT_FILE>' --tessdata '<TESSDATA_PATH>'` тем же Python.
+Укажите `--source-id <SOURCE_ID>`, чтобы ограничить выборку одним материалом. Добавьте `--rerun` для явного повторного прогона этого материала. Для обработки файла напрямую можно запустить `.\scripts\local_ocr.py '<INPUT_FILE>' --tessdata '<TESSDATA_PATH>'` тем же Python.
 
 ## Файлы и исходы
 

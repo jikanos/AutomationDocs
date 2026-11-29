@@ -5,7 +5,7 @@
 ## Рабочая конфигурация
 
 - `<PYTHON_PATH>` — путь к Python с установленными зависимостями.
-- `<OCR_WORKER_PATH>` — путь к `atlas_ocr.py`.
+- `<OCR_WORKER_PATH>` — локальный путь к [скрипту `atlas_ocr.py`](https://github.com/jikanos/AutomationDocs/blob/main/ocr/scripts/atlas_ocr.py).
 - `<TESSDATA_PATH>` — путь к моделям Tesseract `tessdata_fast`.
 - `<ARCHIVE_ROOT>` — путь к локальной папке материалов Приёмщика.
 - `<DATABASE_NAME>` — название базы MongoDB.
