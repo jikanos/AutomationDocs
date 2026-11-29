@@ -46,12 +46,23 @@ class CloudBatchLimitReached(RuntimeError):
 class CloudBatch:
     def __init__(self, client, limit=CLOUD_BATCH_LIMIT):
         self.client = client
-        self.remaining = limit
+        self.limit = limit
+        self.uploaded_files = set()
+        self.requests = 0
 
-    def claim(self, sources, source):
+    @property
+    def remaining(self):
+        return self.limit - len(self.uploaded_files)
+
+    def claim(self, sources, source, restart=False):
         now = datetime.now(timezone.utc)
         previous = source.get('ocr_cloud_attempt')
-        attempt = dict(previous or {}, status='processing', token=uuid4().hex, available_at=now + CLOUD_LEASE)
+        available_at = (previous or {}).get('available_at')
+        if (restart and (previous or {}).get('status') == 'processing' and available_at
+                and available_at.replace(tzinfo=timezone.utc) > now):
+            raise SourceChanged('Облачная попытка по материалу ещё выполняется')
+        attempt = dict({} if restart else previous or {}, status='processing', token=uuid4().hex,
+                       available_at=now + CLOUD_LEASE)
         attempt.setdefault('local_failure', source.get('ocr_last_attempt', {}))
         selector = unchanged_source(source)
         selector['ocr_cloud_attempt'] = previous if previous is not None else {'$exists': False}
@@ -83,9 +94,11 @@ class CloudMaterial:
             return json.loads(cache.read_text(encoding='utf-8'))
 
         def before_submit():
-            if not self.batch.remaining:
+            file_key = (self.source_id, self.filename)
+            if not self.batch.remaining and file_key not in self.batch.uploaded_files:
                 raise CloudBatchLimitReached
-            self.batch.remaining -= 1
+            self.batch.uploaded_files.add(file_key)
+            self.batch.requests += 1
             print(f'source {self.source_id}: {self.filename} — Yandex {model}, страниц: {page_count}', flush=True)
 
         def save_operation(operation_id):
@@ -94,6 +107,7 @@ class CloudMaterial:
             })
             if not result.matched_count:
                 raise SourceChanged('Не удалось сохранить операцию Vision OCR для изменившегося материала')
+            self.operations[key] = operation_id
 
         operation_id = self.operations.get(key)
         if operation_id:
@@ -239,9 +253,15 @@ def publish_result(db, source, revision, artifacts, attempt):
         if attempt['status'] == 'succeeded':
             update['ocr_result_id'] = result_id
         if '_cloud_token' in source:
-            update['ocr_cloud_attempt.status'] = attempt['status']
-            update['ocr_cloud_attempt.available_at'] = (finished + CLOUD_RETRY_DELAY
-                                                        if attempt['status'] == 'temporary_error' else finished)
+            if attempt.get('next_model') == 'table':
+                update['ocr_cloud_attempt.status'] = 'processing'
+                update['ocr_cloud_attempt.available_at'] = finished + CLOUD_LEASE
+                table_files = source['ocr_cloud_attempt'].get('table_files', [])
+                update['ocr_cloud_attempt.table_files'] = [*table_files, attempt['filename']]
+            else:
+                update['ocr_cloud_attempt.status'] = attempt['status']
+                update['ocr_cloud_attempt.available_at'] = (finished + CLOUD_RETRY_DELAY
+                                                            if attempt['status'] == 'temporary_error' else finished)
         updated = db.sources.update_one(unchanged_source(source), {"$set": update}, session=session)
         if updated.matched_count != 1:
             raise SourceChanged("Запись материала изменилась во время обработки")
@@ -261,7 +281,7 @@ def occupied_revisions(db, source, directory, filenames):
     return occupied
 
 
-def process_source(db, root, source, metadata, recognize, font, cloud=None):
+def process_source(db, root, source, metadata, recognize, font, cloud=None, table_files=()):
     directory, files = source_files(root, source)
     if not isinstance(cloud, CloudMaterial):
         check_archive_access(directory, write=True)
@@ -275,6 +295,7 @@ def process_source(db, root, source, metadata, recognize, font, cloud=None):
             subdirectory = Path(str(index)) if len(files) > 1 else Path(".")
             file_staging = staging / subdirectory
             file_staging.mkdir(exist_ok=True)
+            model = 'table' if path.name in table_files else 'page'
             try:
                 previous = source.get('ocr_last_attempt', {})
                 if isinstance(cloud, CloudMaterial):
@@ -286,10 +307,10 @@ def process_source(db, root, source, metadata, recognize, font, cloud=None):
                     error_class = worker.LocalOrientationFailed if reason in ORIENTATION_REASONS else worker.LocalRecognitionFailed
                     failure = error_class(reason, page=previous.get('page'), source_sha256=expected_sha)
                     manifest = worker.build_cloud_result(path, file_staging, metadata, font, cloud, failure,
-                                                         expected_sha, destination / subdirectory)
+                                                         expected_sha, destination / subdirectory, model=model)
                 else:
                     manifest = worker.build_with_fallback(path, file_staging, metadata, recognize, font,
-                                                          cloud, expected_sha, destination / subdirectory)
+                                                          cloud, expected_sha, destination / subdirectory, model=model)
                 if manifest['source_sha256'] != expected_sha:
                     raise OSError('SHA-256 оригинала отличается от данных Приёмщика')
                 worker.publish_file(file_staging, destination / subdirectory, revision, manifest)
@@ -299,6 +320,10 @@ def process_source(db, root, source, metadata, recognize, font, cloud=None):
                              or error.details.get('source_sha256') != expected_sha)
                 attempt.update(status='temporary_error' if temporary else 'needs_review', filename=path.name,
                                reason=str(error), **error.details)
+                if isinstance(error, worker.CloudRecognitionFailed):
+                    attempt['model'] = error.model
+                    if not temporary and error.model == 'page':
+                        attempt['next_model'] = 'table'
                 break
             except CloudBatchLimitReached:
                 attempt.update(status='deferred', filename=path.name, reason='Достигнут лимит файлов для Vision OCR')
@@ -313,18 +338,36 @@ def process_source(db, root, source, metadata, recognize, font, cloud=None):
                                   file_revision=revision, page_count=manifest['page_count'],
                                   searchable_pdf_path=(relative / 'searchable.pdf').as_posix(),
                                   pages_json_path=(relative / 'pages.json').as_posix()))
+            if manifest.get('model') and 'model' not in attempt:
+                attempt['model'] = manifest['model']
 
     attempt.update(finished_at=datetime.now(timezone.utc).isoformat(),
                    diagnostic_path=(destination / 'attempt.json').relative_to(directory).as_posix())
     worker.finish_revision(destination, revision, attempt)
     publish_result(db, source, revision, artifacts, attempt)
     print(f"source {source['_id']}: ревизия {revision}, {attempt['diagnostic_path']}", flush=True)
-    return attempt['status']
+    return 'retry_table' if attempt.get('next_model') else attempt['status']
 
 
 def run_source(db, root, source, metadata, recognize, font, cloud=None):
+    table_files = set(source.get('ocr_cloud_attempt', {}).get('table_files', [])) if isinstance(cloud, CloudMaterial) else set()
     try:
-        status = process_source(db, root, source, metadata, recognize, font, cloud)
+        while True:
+            status = process_source(db, root, source, metadata, recognize, font, cloud, table_files)
+            if status != 'retry_table':
+                break
+            current = db.sources.find_one({'_id': source['_id']}, PROJECTION)
+            previous = (current or {}).get('ocr_last_attempt', {})
+            if (not current or current['receipt_result'] != source['receipt_result']
+                    or previous.get('next_model') != 'table' or previous.get('filename') in table_files):
+                raise SourceChanged('Не удалось продолжить попытку распознавания моделью table')
+            table_files.add(previous['filename'])
+            if isinstance(cloud, CloudMaterial):
+                if current.get('ocr_cloud_attempt', {}).get('token') != source['_cloud_token']:
+                    raise SourceChanged('Материал обрабатывается другой копией Worker')
+                current['_cloud_token'] = source['_cloud_token']
+                cloud.selector = unchanged_source(current)
+            source = current
     except CloudBatchLimitReached:
         status = 'deferred'
     except (OSError, ValueError, KeyError, SourceChanged) as error:
@@ -334,7 +377,7 @@ def run_source(db, root, source, metadata, recognize, font, cloud=None):
     return status
 
 
-def run_cloud_queue(db, root, sources, metadata, recognize, font, client):
+def run_cloud_queue(db, root, sources, metadata, recognize, font, client, restart=False):
     batch = CloudBatch(client)
     outcomes = []
     for source in sources:
@@ -343,7 +386,7 @@ def run_cloud_queue(db, root, sources, metadata, recognize, font, client):
         try:
             directory, _ = source_files(root, source)
             check_archive_access(directory, write=True)
-            claimed = batch.claim(db.sources, source)
+            claimed = batch.claim(db.sources, source, restart=restart)
         except (OSError, ValueError, KeyError, SourceChanged) as error:
             print(f"source {source['_id']}: {error}", file=sys.stderr)
             outcomes.append('temporary_error')
@@ -352,7 +395,7 @@ def run_cloud_queue(db, root, sources, metadata, recognize, font, client):
         status = run_source(db, root, claimed, metadata, recognize, font, cloud)
         cloud.finish(status)
         outcomes.append(status)
-    print(f'Файлов отправлено в Yandex Vision OCR: {CLOUD_BATCH_LIMIT - batch.remaining}')
+    print(f'Файлов отправлено в Yandex Vision OCR: {len(batch.uploaded_files)}, запросов: {batch.requests}')
     return outcomes
 
 
@@ -405,10 +448,14 @@ def main():
                   tesseract.PyTessBaseAPI(path=models, lang="osd", psm=tesseract.PSM.OSD_ONLY) as orientation):
                 recognize = partial(worker.recognize_scan, engine=engine, orientation_engine=orientation)
                 metadata, font = worker.tesseract_metadata(LANGUAGE), worker.ocr_font()
-                manual_cloud = cloud if args.source_id is not None else None
-                outcomes = [run_source(db, root, source, metadata, recognize, font, manual_cloud)
+                outcomes = [run_source(db, root, source, metadata, recognize, font)
                             for source in sources]
-                if queue_enabled:
+                if cloud and args.source_id is not None and outcomes == ['needs_review']:
+                    source = db.sources.find_one({'_id': args.source_id}, PROJECTION)
+                    attempt = (source or {}).get('ocr_last_attempt', {})
+                    if attempt.get('reason') in ORIENTATION_REASONS | OTHER_OCR_REASONS:
+                        outcomes = run_cloud_queue(db, root, [source], metadata, recognize, font, cloud, restart=True)
+                elif queue_enabled:
                     local_pending = bool(eligible_sources(db.sources, None, False, 1))
                     if local_pending:
                         print('В локальной очереди ещё есть материалы. Очередь Яндекса отложена.')

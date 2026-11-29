@@ -48,6 +48,12 @@ class LocalOrientationFailed(LocalRecognitionFailed):
     pass
 
 
+class CloudRecognitionFailed(ReviewRequired):
+    def __init__(self, reason, model=None, **details):
+        super().__init__(reason, **details)
+        self.model = model
+
+
 def write_json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -252,15 +258,20 @@ def process_page(output, source_pdf, source_image, index, recognize, font):
     return result
 
 
+def pdf_text_tokens(text):
+    # PDF text extraction may return a soft hyphen for a visible hyphen glyph.
+    return Counter(text.replace('\u00ad', '-').casefold().split())
+
+
 def validate_pdf(path, pages):
     with pdf.open(path) as document:
         if len(document) != len(pages):
             raise RuntimeError("Проверка PDF обнаружила несоответствие числа страниц")
         for page, result in zip(document, pages, strict=True):
-            expected = Counter(word.casefold() for word in result["text"].split())
+            expected = pdf_text_tokens(result['text'])
             if not expected:
                 continue
-            extracted = Counter(word.casefold() for word in page.get_text().split())
+            extracted = pdf_text_tokens(page.get_text())
             if sum((expected & extracted).values()) / expected.total() < 0.95:
                 raise LocalRecognitionFailed("Проверка PDF выявила потерю текста", page=page.number + 1)
 
@@ -347,7 +358,7 @@ def cloud_page(annotation, image, model):
     if not any(character.isalnum() for character in text):
         if is_blank(image):
             return [], dict(details, method='blank', text='')
-        raise ReviewRequired('Vision OCR не нашёл читаемый текст на непустой странице')
+        raise CloudRecognitionFailed('Vision OCR не нашёл читаемый текст на непустой странице')
 
     scale_x = image.width / int(annotation['width'])
     scale_y = image.height / int(annotation['height'])
@@ -359,19 +370,18 @@ def cloud_page(annotation, image, model):
                 continue
             box = word.get('boundingBox') or word.get('bounding_box')
             if not box or not box.get('vertices'):
-                raise ReviewRequired('Vision OCR не вернул координаты слова')
+                raise CloudRecognitionFailed('Vision OCR не вернул координаты слова')
             vertices = box['vertices']
             x = [float(vertex.get('x', 0)) * scale_x for vertex in vertices]
             y = [float(vertex.get('y', 0)) * scale_y for vertex in vertices]
             words.append((value, (min(x), min(y), max(x) - min(x), max(y) - min(y)), None))
     if not words:
-        raise ReviewRequired('Vision OCR не вернул координаты слов')
+        raise CloudRecognitionFailed('Vision OCR не вернул координаты слов')
     return words, details
 
 
 def build_cloud_result(source, staging, metadata, font, cloud, local_error, expected_sha=None,
-                       response_directory=None):
-    model = 'table' if isinstance(local_error, LocalOrientationFailed) else 'page'
+                       response_directory=None, model='page'):
     digest = local_error.details['source_sha256']
     if expected_sha is not None and digest != expected_sha:
         raise OSError('SHA-256 оригинала отличается от данных Приёмщика')
@@ -415,7 +425,10 @@ def build_cloud_result(source, staging, metadata, font, cloud, local_error, expe
                 else:
                     image, dpi = read_image_frame(original, index), DPI
                 words, details = cloud_page(annotation, image, model)
-                add_scan_page(output, image, dpi, words, font)
+                try:
+                    add_scan_page(output, image, dpi, words, font)
+                except ReviewRequired as error:
+                    raise CloudRecognitionFailed(str(error)) from error
                 pages.append(dict(page=page_number, **details))
             page_number = None
             pdf_path = staging / 'searchable.pdf'
@@ -424,6 +437,9 @@ def build_cloud_result(source, staging, metadata, font, cloud, local_error, expe
         validate_pdf(pdf_path, pages)
     except YandexRejected as error:
         raise ReviewRequired(str(error), **local_error.details) from error
+    except (CloudRecognitionFailed, LocalRecognitionFailed) as error:
+        details = dict(source_sha256=digest, page=page_number) | error.details
+        raise CloudRecognitionFailed(str(error), model=model, **details) from error
     except ReviewRequired as error:
         details = dict(source_sha256=digest, page=page_number) | error.details
         raise ReviewRequired(str(error), **details) from error
@@ -439,13 +455,13 @@ def build_cloud_result(source, staging, metadata, font, cloud, local_error, expe
 
 
 def build_with_fallback(source, staging, metadata, recognize, font, cloud=None, expected_sha=None,
-                        response_directory=None):
+                        response_directory=None, model='page'):
     try:
         return build_result(source, staging, metadata, recognize, font)
     except LocalRecognitionFailed as error:
         if cloud is None:
             raise
-        return build_cloud_result(source, staging, metadata, font, cloud, error, expected_sha, response_directory)
+        return build_cloud_result(source, staging, metadata, font, cloud, error, expected_sha, response_directory, model)
 
 
 def legacy_revisions(directory, filenames):
@@ -511,32 +527,44 @@ def publish_file(staging, destination, revision, manifest):
 
 
 def run_file(source, output_dir, engine_metadata, recognize, font, cloud=None):
-    context = {'source': source.name}
-    try:
-        revision, destination = begin_revision(output_dir, legacy_revisions(output_dir, [source.name]), context)
+    local_error = None
+    occupied = legacy_revisions(output_dir, [source.name])
+    for model in (None, 'page', 'table') if cloud else (None,):
+        context = {'source': source.name, 'engine': 'Yandex Vision OCR' if model else 'Tesseract'}
+        if model:
+            context['model'] = model
         try:
-            with staging_directory(destination) as staging:
-                manifest = build_with_fallback(source, staging, engine_metadata, recognize, font, cloud,
-                                               response_directory=destination)
-                publish_file(staging, destination, revision, manifest)
-        except ReviewRequired as error:
-            cause = error.__cause__
-            status = ('temporary_error' if isinstance(cause, OSError) and not isinstance(cause, UnidentifiedImageError)
-                      else 'needs_review')
-            finish_revision(destination, revision, dict(context, status=status, reason=str(error), **error.details))
-            print(f"{source.name}: {status}, ревизия {revision}. {error}")
+            revision, destination = begin_revision(output_dir, occupied, context)
+            try:
+                with staging_directory(destination) as staging:
+                    if model:
+                        manifest = build_cloud_result(source, staging, engine_metadata, font, cloud, local_error,
+                                                      response_directory=destination, model=model)
+                    else:
+                        manifest = build_result(source, staging, engine_metadata, recognize, font)
+                    publish_file(staging, destination, revision, manifest)
+            except ReviewRequired as error:
+                cause = error.__cause__
+                status = ('temporary_error' if isinstance(cause, OSError) and not isinstance(cause, UnidentifiedImageError)
+                          else 'needs_review')
+                finish_revision(destination, revision, dict(context, status=status, reason=str(error), **error.details))
+                print(f"{source.name}: {status}, ревизия {revision}. {error}")
+                if cloud and not model and isinstance(error, LocalRecognitionFailed):
+                    local_error = error
+                    continue
+                if model == 'page' and isinstance(error, CloudRecognitionFailed):
+                    continue
+                return None
+            except (OSError, ValueError, RuntimeError) as error:
+                finish_revision(destination, revision, dict(context, status='temporary_error', reason=str(error)))
+                print(f"Ошибка обработки: {source.name}, ревизия {revision}. {error}", file=sys.stderr)
+                return None
+            finish_revision(destination, revision, dict(context, status='succeeded'))
+        except OSError as error:
+            print(f"Ошибка обработки: {source.name}. {error}", file=sys.stderr)
             return None
-        except (OSError, ValueError, RuntimeError) as error:
-            finish_revision(destination, revision, dict(context, status='temporary_error', reason=str(error)))
-            print(f"Ошибка обработки: {source.name}, ревизия {revision}. {error}", file=sys.stderr)
-            return None
-        finish_revision(destination, revision, dict(context, status='succeeded'))
-    except OSError as error:
-        print(f"Ошибка обработки: {source.name}. {error}", file=sys.stderr)
-        return None
-
-    print(f"Готово, ревизия {revision}: {destination}")
-    return destination
+        print(f"Готово, ревизия {revision}: {destination}")
+        return destination
 
 
 def parse_inputs(parser, paths, output_dir):
