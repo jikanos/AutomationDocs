@@ -1,13 +1,18 @@
 """Run the local OCR Worker on materials selected from MongoDB Atlas."""
 
 import argparse
+import hashlib
+import json
 import os
 import re
 import sys
-from datetime import datetime, timezone
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from itertools import islice
 from pathlib import Path
+from tempfile import mkstemp
+from uuid import uuid4
 
 from bson import ObjectId
 from PIL import UnidentifiedImageError
@@ -19,12 +24,97 @@ import local_ocr as worker
 
 
 LANGUAGE = "rus+eng"
-PROJECTION = {"receipt_result": 1, "ocr_result_id": 1, "ocr_last_attempt": 1}
+PROJECTION = {"receipt_result": 1, "ocr_result_id": 1, "ocr_revision": 1,
+              "ocr_last_attempt": 1, "ocr_cloud_attempt": 1}
 SHA256 = re.compile(r"[a-f0-9]{64}", re.IGNORECASE | re.ASCII)
+CLOUD_BATCH_LIMIT = 10
+CLOUD_LEASE = timedelta(hours=2)
+CLOUD_RETRY_DELAY = timedelta(minutes=10)
+ORIENTATION_REASONS = {"Не удалось уверенно определить ориентацию", "Неоднозначное направление встроенного текста"}
+OTHER_OCR_REASONS = {"Слишком большой или неоднозначный наклон", "На непустой странице не найден читаемый текст",
+                     "Низкая уверенность распознавания", "Проверка PDF выявила потерю текста"}
 
 
 class SourceChanged(RuntimeError):
     pass
+
+
+class CloudBatchLimitReached(RuntimeError):
+    pass
+
+
+class CloudBatch:
+    def __init__(self, client, limit=CLOUD_BATCH_LIMIT):
+        self.client = client
+        self.remaining = limit
+
+    def claim(self, sources, source):
+        now = datetime.now(timezone.utc)
+        previous = source.get('ocr_cloud_attempt')
+        attempt = dict(previous or {}, status='processing', token=uuid4().hex, available_at=now + CLOUD_LEASE)
+        attempt.setdefault('local_failure', source.get('ocr_last_attempt', {}))
+        selector = unchanged_source(source)
+        selector['ocr_cloud_attempt'] = previous if previous is not None else {'$exists': False}
+        result = sources.update_one(selector, {'$set': {'ocr_cloud_attempt': attempt}})
+        if not result.matched_count:
+            raise SourceChanged('Материал уже взят другой копией Worker')
+        return dict(source, ocr_cloud_attempt=attempt, _cloud_token=attempt['token'])
+
+
+class CloudMaterial:
+    def __init__(self, batch, sources, source, directory):
+        self.batch = batch
+        self.sources = sources
+        self.selector = unchanged_source(source)
+        self.source_id = source['_id']
+        self.directory = directory
+        self.operations = source['ocr_cloud_attempt'].get('operations', {})
+        self.cache_paths = set()
+        self.filename = None
+
+    def recognize(self, content, mime_type, page_count, languages, model):
+        key = hashlib.sha256(content).hexdigest() + '_' + model
+        cache = worker.ocr_directory(self.directory) / f'.yandex-{key}.json'
+        self.cache_paths.add(cache)
+        if cache.is_symlink():
+            raise OSError('Файл кэша Vision OCR перенаправлен в другое место')
+        if cache.is_file():
+            print(f'source {self.source_id}: {self.filename} — Yandex {model}, сохранённый результат')
+            return json.loads(cache.read_text(encoding='utf-8'))
+
+        def before_submit():
+            if not self.batch.remaining:
+                raise CloudBatchLimitReached
+            self.batch.remaining -= 1
+            print(f'source {self.source_id}: {self.filename} — Yandex {model}, страниц: {page_count}', flush=True)
+
+        def save_operation(operation_id):
+            result = self.sources.update_one(self.selector, {
+                '$set': {f'ocr_cloud_attempt.operations.{key}': operation_id},
+            })
+            if not result.matched_count:
+                raise SourceChanged('Не удалось сохранить операцию Vision OCR для изменившегося материала')
+
+        operation_id = self.operations.get(key)
+        if operation_id:
+            print(f'source {self.source_id}: {self.filename} — Yandex {model}, получаем результат операции')
+        result = self.batch.client.recognize(content, mime_type, page_count, languages, model,
+                                             operation_id=operation_id, on_operation=save_operation,
+                                             before_submit=before_submit)
+        worker.write_diagnostic(cache, result)
+        return result
+
+    def finish(self, status):
+        now = datetime.now(timezone.utc)
+        available_at = now + CLOUD_RETRY_DELAY if status == 'temporary_error' else now
+        self.sources.update_one({'_id': self.source_id, 'ocr_cloud_attempt.token': self.selector['ocr_cloud_attempt.token']},
+                                {'$set': {'ocr_cloud_attempt.status': status, 'ocr_cloud_attempt.available_at': available_at}})
+        if status in ('succeeded', 'needs_review'):
+            for cache in self.cache_paths:
+                try:
+                    cache.unlink(missing_ok=True)
+                except OSError:
+                    print(f'source {self.source_id}: не удалось удалить временный ответ Vision OCR', file=sys.stderr)
 
 
 def atlas_uri():
@@ -65,11 +155,21 @@ def decrypt_windows_uri(encrypted):
         release(plain.data)
 
 
-def eligible_sources(sources, source_id, rerun, limit):
+def eligible_sources(sources, source_id, rerun, limit, cloud_queue=False):
     query = {"receipt_result.files.0": {"$exists": True}}
-    if not rerun:
+    if cloud_queue:
+        query.update({
+            "ocr_result_id": {"$exists": False},
+            "$or": [{"ocr_cloud_attempt": {"$exists": False},
+                     "ocr_last_attempt.status": "needs_review",
+                     "ocr_last_attempt.reason": {"$in": sorted(ORIENTATION_REASONS | OTHER_OCR_REASONS)}},
+                    {"ocr_cloud_attempt.status": {"$in": ["processing", "deferred", "temporary_error"]},
+                     "ocr_cloud_attempt.available_at": {"$lte": datetime.now(timezone.utc)}}],
+        })
+    elif not rerun:
         query.update({"ocr_result_id": {"$exists": False},
-                      "ocr_last_attempt.status": {"$ne": "needs_review"}})
+                      "ocr_last_attempt.status": {"$ne": "needs_review"},
+                      "ocr_cloud_attempt.status": {"$nin": ["processing", "deferred", "temporary_error"]}})
     if source_id is not None:
         query["_id"] = source_id
     with sources.find(query, PROJECTION).sort("_id", 1) as cursor:
@@ -101,83 +201,159 @@ def source_files(root, source):
     return directory, files
 
 
+def check_archive_access(directory, write=False):
+    try:
+        with os.scandir(directory) as entries:
+            next(entries, None)
+        if write:
+            descriptor, probe = mkstemp(prefix='.ocr-access-', dir=directory)
+            try:
+                with os.fdopen(descriptor, 'wb') as file:
+                    file.write(b'OCR\n')
+            finally:
+                Path(probe).unlink()
+    except OSError as error:
+        access = 'чтения и записи' if write else 'чтения'
+        raise OSError(f'Локальное хранилище недоступно для {access}: {directory}') from error
+
+
 def unchanged_source(source):
     selector = {"_id": source["_id"], "receipt_result": source["receipt_result"]}
-    for field in ("ocr_result_id", "ocr_last_attempt"):
+    for field in ("ocr_result_id", "ocr_last_attempt", "ocr_revision"):
         selector[field] = source.get(field, {"$exists": False})
+    if '_cloud_token' in source:
+        selector['ocr_cloud_attempt.token'] = source['_cloud_token']
     return selector
 
 
-def mark_review(db, source, path, directory, error):
-    diagnostic = directory / f"{path.name}.review.json"
-    worker.write_diagnostic(diagnostic, dict(status="review_required", source=path.name,
-                                             reason=str(error), **error.details))
-    result = db.sources.update_one(unchanged_source(source), {"$set": {"ocr_last_attempt": {
-        "status": "needs_review", "finished_at": datetime.now(timezone.utc), "filename": path.name,
-        "page": error.details.get("page"), "reason": str(error), "diagnostic_path": diagnostic.name,
-    }}})
-    if result.matched_count != 1:
-        raise SourceChanged("Запись материала изменилась во время обработки")
-    return "needs_review"
-
-
-def publish_result(db, source, revision, artifacts):
+def publish_result(db, source, revision, artifacts, attempt):
     # Keep retries of the transaction tied to the same result identifier.
     result_id = ObjectId()
-    finished = datetime.now(timezone.utc)
+    finished = datetime.fromisoformat(attempt['finished_at'])
     ocr_data = db.ocr_data
     ocr_data.create_index([("source_id", 1), ("revision", 1)], unique=True)
 
     def register(session):
-        updated = db.sources.update_one(unchanged_source(source), {"$set": {
-            "ocr_result_id": result_id,
-            "ocr_last_attempt": {"status": "succeeded", "finished_at": finished},
-        }}, session=session)
+        last_attempt = dict(attempt, revision=revision, finished_at=finished)
+        update = {'ocr_revision': revision, 'ocr_last_attempt': last_attempt}
+        if attempt['status'] == 'succeeded':
+            update['ocr_result_id'] = result_id
+        if '_cloud_token' in source:
+            update['ocr_cloud_attempt.status'] = attempt['status']
+            update['ocr_cloud_attempt.available_at'] = (finished + CLOUD_RETRY_DELAY
+                                                        if attempt['status'] == 'temporary_error' else finished)
+        updated = db.sources.update_one(unchanged_source(source), {"$set": update}, session=session)
         if updated.matched_count != 1:
             raise SourceChanged("Запись материала изменилась во время обработки")
         ocr_data.insert_one({"_id": result_id, "source_id": source["_id"], "revision": revision,
-                             "processed_at": finished, "files": artifacts}, session=session)
+                             "processed_at": finished, "status": attempt['status'],
+                             "attempt_path": attempt['diagnostic_path'], "files": artifacts}, session=session)
 
     with db.client.start_session() as session:
         session.with_transaction(register, write_concern=WriteConcern("majority"))
     return result_id
 
 
-def process_source(db, root, source, metadata, recognize, font):
+def occupied_revisions(db, source, directory, filenames):
+    occupied = worker.legacy_revisions(directory, filenames)
+    with db.ocr_data.find({"source_id": source["_id"]}, {"_id": 0, "revision": 1}) as revisions:
+        occupied.update(row['revision'] for row in revisions)
+    return occupied
+
+
+def process_source(db, root, source, metadata, recognize, font, cloud=None):
     directory, files = source_files(root, source)
-    with worker.staging_directory(directory) as staging:
-        prepared = []
+    if not isinstance(cloud, CloudMaterial):
+        check_archive_access(directory, write=True)
+    occupied = occupied_revisions(db, source, directory, [path.name for path, _ in files])
+    context = {'source_id': source['_id'], 'started_at': datetime.now(timezone.utc).isoformat()}
+    revision, destination = worker.begin_revision(directory, occupied, context)
+    attempt = dict(context, status='succeeded')
+    artifacts = []
+    with worker.staging_directory(destination) as staging:
         for index, (path, expected_sha) in enumerate(files, 1):
             subdirectory = Path(str(index)) if len(files) > 1 else Path(".")
             file_staging = staging / subdirectory
             file_staging.mkdir(exist_ok=True)
             try:
-                manifest = worker.build_result(path, file_staging, metadata, recognize, font)
+                previous = source.get('ocr_last_attempt', {})
+                if isinstance(cloud, CloudMaterial):
+                    previous = source['ocr_cloud_attempt']['local_failure']
+                    cloud.filename = path.name
+                if (isinstance(cloud, CloudMaterial) and previous.get('filename') == path.name
+                        and previous.get('source_sha256', expected_sha) == expected_sha):
+                    reason = previous['reason']
+                    error_class = worker.LocalOrientationFailed if reason in ORIENTATION_REASONS else worker.LocalRecognitionFailed
+                    failure = error_class(reason, page=previous.get('page'), source_sha256=expected_sha)
+                    manifest = worker.build_cloud_result(path, file_staging, metadata, font, cloud, failure,
+                                                         expected_sha, destination / subdirectory)
+                else:
+                    manifest = worker.build_with_fallback(path, file_staging, metadata, recognize, font,
+                                                          cloud, expected_sha, destination / subdirectory)
+                if manifest['source_sha256'] != expected_sha:
+                    raise OSError('SHA-256 оригинала отличается от данных Приёмщика')
+                worker.publish_file(file_staging, destination / subdirectory, revision, manifest)
             except worker.ReviewRequired as error:
                 cause = error.__cause__
-                if isinstance(cause, OSError) and not isinstance(cause, UnidentifiedImageError):
-                    raise OSError("Временный сбой при чтении или записи файла") from error
-                if error.details.get("source_sha256") != expected_sha:
-                    raise OSError("Не удалось подтвердить SHA-256 оригинала") from error
-                return mark_review(db, source, path, directory, error)
-            if manifest["source_sha256"] != expected_sha:
-                raise OSError("SHA-256 оригинала отличается от данных Приёмщика")
-            prepared.append((subdirectory, manifest))
+                temporary = (isinstance(cause, OSError) and not isinstance(cause, UnidentifiedImageError)
+                             or error.details.get('source_sha256') != expected_sha)
+                attempt.update(status='temporary_error' if temporary else 'needs_review', filename=path.name,
+                               reason=str(error), **error.details)
+                break
+            except CloudBatchLimitReached:
+                attempt.update(status='deferred', filename=path.name, reason='Достигнут лимит файлов для Vision OCR')
+                break
+            except (OSError, ValueError, KeyError, RuntimeError) as error:
+                if isinstance(error, SourceChanged):
+                    raise
+                attempt.update(status='temporary_error', filename=path.name, reason=str(error))
+                break
+            relative = (destination / subdirectory).relative_to(directory)
+            artifacts.append(dict(source_filename=manifest['source'], source_sha256=expected_sha,
+                                  file_revision=revision, page_count=manifest['page_count'],
+                                  searchable_pdf_path=(relative / 'searchable.pdf').as_posix(),
+                                  pages_json_path=(relative / 'pages.json').as_posix()))
 
-        occupied = worker.legacy_revisions(directory, [path.name for path, _ in files])
-        with db.ocr_data.find({"source_id": source["_id"]}, {"_id": 0, "revision": 1}) as revisions:
-            occupied.update(row["revision"] for row in revisions)
-        revision, destination = worker.publish_revision(staging, directory, prepared, occupied)
-        relative = destination.relative_to(directory)
-        artifacts = [dict(source_filename=manifest["source"], source_sha256=manifest["source_sha256"],
-                          file_revision=revision, page_count=manifest["page_count"],
-                          searchable_pdf_path=(relative / subdirectory / "searchable.pdf").as_posix(),
-                          pages_json_path=(relative / subdirectory / "pages.json").as_posix())
-                     for subdirectory, manifest in prepared]
+    attempt.update(finished_at=datetime.now(timezone.utc).isoformat(),
+                   diagnostic_path=(destination / 'attempt.json').relative_to(directory).as_posix())
+    worker.finish_revision(destination, revision, attempt)
+    publish_result(db, source, revision, artifacts, attempt)
+    print(f"source {source['_id']}: ревизия {revision}, {attempt['diagnostic_path']}", flush=True)
+    return attempt['status']
 
-        result_id = publish_result(db, source, revision, artifacts)
-        print(f"source {source['_id']}: ревизия {revision}, ocr_result_id = {result_id}")
-        return "succeeded"
+
+def run_source(db, root, source, metadata, recognize, font, cloud=None):
+    try:
+        status = process_source(db, root, source, metadata, recognize, font, cloud)
+    except CloudBatchLimitReached:
+        status = 'deferred'
+    except (OSError, ValueError, KeyError, SourceChanged) as error:
+        print(f"source {source['_id']}: {error}", file=sys.stderr)
+        status = "temporary_error"
+    print(f"source {source['_id']}: {status}", flush=True)
+    return status
+
+
+def run_cloud_queue(db, root, sources, metadata, recognize, font, client):
+    batch = CloudBatch(client)
+    outcomes = []
+    for source in sources:
+        if not batch.remaining:
+            break
+        try:
+            directory, _ = source_files(root, source)
+            check_archive_access(directory, write=True)
+            claimed = batch.claim(db.sources, source)
+        except (OSError, ValueError, KeyError, SourceChanged) as error:
+            print(f"source {source['_id']}: {error}", file=sys.stderr)
+            outcomes.append('temporary_error')
+            continue
+        cloud = CloudMaterial(batch, db.sources, claimed, directory)
+        status = run_source(db, root, claimed, metadata, recognize, font, cloud)
+        cloud.finish(status)
+        outcomes.append(status)
+    print(f'Файлов отправлено в Yandex Vision OCR: {CLOUD_BATCH_LIMIT - batch.remaining}')
+    return outcomes
 
 
 def main():
@@ -190,11 +366,24 @@ def main():
     parser.add_argument("--limit", type=int, default=1)
     parser.add_argument("--source-id", type=int)
     parser.add_argument("--rerun", action="store_true", help="явно повторить OCR выбранного source")
+    parser.add_argument("--yandex-fallback", action="store_true",
+                        help="после локальной очереди передать до 10 проблемных файлов в Vision OCR")
+    parser.add_argument("--check-archive", action="store_true", help="проверить доступ к архиву и завершить запуск")
     args = parser.parse_args()
     if args.limit < 1 or (args.rerun and args.source_id is None):
         parser.error("Лимит должен быть положительным. Для --rerun нужен --source-id.")
-    if not args.archive_root.is_dir():
-        parser.error("Локальный архив недоступен")
+    try:
+        root = args.archive_root.resolve()
+        check_archive_access(root, write=True)
+    except OSError as error:
+        parser.error(str(error))
+    if args.check_archive:
+        print(f"Локальный архив доступен для чтения и записи: {root}")
+        return 0
+    try:
+        cloud = worker.VisionOCR.from_configuration() if args.yandex_fallback else None
+    except ValueError as error:
+        parser.error(str(error))
     try:
         uri = atlas_uri()
     except (OSError, ValueError):
@@ -202,7 +391,6 @@ def main():
     if not uri:
         parser.error("Сохраните подключение через Save Atlas connection.cmd или задайте OCR_MONGODB_URI")
 
-    root = args.archive_root.resolve()
     models = str(args.tessdata.resolve())
     tesseract = worker.tesserocr
     try:
@@ -210,23 +398,25 @@ def main():
             db = client[args.database]
             sources = eligible_sources(db.sources, args.source_id, args.rerun, args.limit)
             print(f"Выбрано материалов: {len(sources)}")
-            if not sources:
+            queue_enabled = cloud is not None and args.source_id is None
+            if not sources and not queue_enabled:
                 return 0
             with (tesseract.PyTessBaseAPI(path=models, lang=LANGUAGE, psm=tesseract.PSM.AUTO) as engine,
                   tesseract.PyTessBaseAPI(path=models, lang="osd", psm=tesseract.PSM.OSD_ONLY) as orientation):
                 recognize = partial(worker.recognize_scan, engine=engine, orientation_engine=orientation)
                 metadata, font = worker.tesseract_metadata(LANGUAGE), worker.ocr_font()
-                outcomes = []
-                for source in sources:
-                    try:
-                        status = process_source(db, root, source, metadata, recognize, font)
-                    except worker.RevisionLimitReached as error:
-                        print(f"source {source['_id']}: {error}")
-                        status = "revision_limit"
-                    except (OSError, ValueError, KeyError, SourceChanged):
-                        status = "temporary_error"
-                    outcomes.append(status)
-                    print(f"source {source['_id']}: {status}")
+                manual_cloud = cloud if args.source_id is not None else None
+                outcomes = [run_source(db, root, source, metadata, recognize, font, manual_cloud)
+                            for source in sources]
+                if queue_enabled:
+                    local_pending = bool(eligible_sources(db.sources, None, False, 1))
+                    if local_pending:
+                        print('В локальной очереди ещё есть материалы. Очередь Яндекса отложена.')
+                    else:
+                        pending = eligible_sources(db.sources, None, False, CLOUD_BATCH_LIMIT, cloud_queue=True)
+                        print(f'Выбрано проблемных материалов: {len(pending)}')
+                        outcomes.extend(run_cloud_queue(db, root, pending, metadata, recognize, font, cloud))
+                    print('Итог запуска:', json.dumps(Counter(outcomes), ensure_ascii=False))
                 return 0 if all(status == "succeeded" for status in outcomes) else 2
     except PyMongoError as error:
         print(f"Ошибка MongoDB: {type(error).__name__}. Проверьте подключение и права в Atlas.", file=sys.stderr)

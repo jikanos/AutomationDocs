@@ -2,7 +2,6 @@
 
 import argparse
 import csv
-import errno
 import hashlib
 import io
 import json
@@ -19,17 +18,20 @@ from uuid import uuid4
 
 import pymupdf as pdf
 import tesserocr
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+from yandex_ocr import MAX_FILE_SIZE, MAX_IMAGE_PIXELS, MAX_PAGES, VisionOCR, YandexRejected, YandexUnavailable
 
 
 EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
+VISION_IMAGE_TYPES = {'.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg'}
+VISION_LANGUAGES = {'rus': 'ru', 'eng': 'en'}
 DPI = 300
 MAX_RENDER_PIXELS = 30_000_000
 MIN_ORIENTATION_CONFIDENCE = 15
 MIN_MEAN_CONFIDENCE = 80
 LOW_WORD_CONFIDENCE = 50
 MAX_LOW_WORD_FRACTION = 0.20
-MAX_REVISION = 100
 
 
 class ReviewRequired(Exception):
@@ -38,7 +40,11 @@ class ReviewRequired(Exception):
         self.details = details
 
 
-class RevisionLimitReached(ReviewRequired):
+class LocalRecognitionFailed(ReviewRequired):
+    pass
+
+
+class LocalOrientationFailed(LocalRecognitionFailed):
     pass
 
 
@@ -82,7 +88,7 @@ def read_native_text(page):
         return None
     direction, weight = votes.most_common(1)[0]
     if direction is None or weight / votes.total() < 0.75:
-        raise ReviewRequired("Неоднозначное направление встроенного текста")
+        raise LocalOrientationFailed("Неоднозначное направление встроенного текста")
     return text, (-direction) % 360
 
 
@@ -146,8 +152,8 @@ def prepare_scan(image, dpi, engine, orientation_engine):
             orientation = detect_orientation(image, dpi, orientation_engine)
             confidence = orientation["orient_conf"] if orientation else 0
         if confidence < MIN_ORIENTATION_CONFIDENCE:
-            raise ReviewRequired("Не удалось уверенно определить ориентацию",
-                                 orientation_confidence=round(confidence, 2) if orientation else None)
+            raise LocalOrientationFailed("Не удалось уверенно определить ориентацию",
+                                          orientation_confidence=round(confidence, 2) if orientation else None)
 
     angle_ccw = orientation["orient_deg"]
     if angle_ccw:
@@ -155,8 +161,8 @@ def prepare_scan(image, dpi, engine, orientation_engine):
 
     deskew = estimate_deskew(image, dpi, engine)
     if abs(first_deskew + deskew) > 12:
-        raise ReviewRequired("Слишком большой или неоднозначный наклон",
-                             estimated_deskew_ccw=round(first_deskew + deskew, 2))
+        raise LocalRecognitionFailed("Слишком большой или неоднозначный наклон",
+                                     estimated_deskew_ccw=round(first_deskew + deskew, 2))
     if deskew:
         image = rotate_skew(image, deskew)
         engine.SetImage(image)
@@ -177,12 +183,12 @@ def recognize_scan(image, dpi, engine, orientation_engine, layout_engine=None):
     engine.Recognize()
     text, words = text_rows(engine)
     if not words or not any(character.isalnum() for character in text):
-        raise ReviewRequired("На непустой странице не найден читаемый текст")
+        raise LocalRecognitionFailed("На непустой странице не найден читаемый текст")
     mean_confidence = engine.MeanTextConf()
     low_fraction = sum(word[2] < LOW_WORD_CONFIDENCE for word in words) / len(words)
     if mean_confidence < MIN_MEAN_CONFIDENCE or low_fraction > MAX_LOW_WORD_FRACTION:
-        raise ReviewRequired("Низкая уверенность распознавания", mean_confidence=mean_confidence,
-                             low_confidence_fraction=round(low_fraction, 3))
+        raise LocalRecognitionFailed("Низкая уверенность распознавания", mean_confidence=mean_confidence,
+                                     low_confidence_fraction=round(low_fraction, 3))
 
     details = dict(method="ocr", text=text, mean_confidence=mean_confidence, **geometry)
     return image, words, details
@@ -213,6 +219,13 @@ def add_scan_page(output, image, dpi, words, font):
     layer.commit()
 
 
+def read_image_frame(source_image, index):
+    source_image.seek(index)
+    oriented = ImageOps.exif_transpose(source_image).convert("RGBA")
+    background = Image.new("RGBA", oriented.size, "white")
+    return Image.alpha_composite(background, oriented).convert("RGB")
+
+
 def process_page(output, source_pdf, source_image, index, recognize, font):
     if source_pdf is not None:
         page = source_pdf[index]
@@ -224,10 +237,7 @@ def process_page(output, source_pdf, source_image, index, recognize, font):
             return dict(method="embedded_text", text=text, rotation_clockwise=rotation)
         image, dpi = render_scan(page)
     else:
-        source_image.seek(index)
-        oriented = ImageOps.exif_transpose(source_image).convert("RGBA")
-        background = Image.new("RGBA", oriented.size, "white")
-        image = Image.alpha_composite(background, oriented).convert("RGB")
+        image = read_image_frame(source_image, index)
         dpi = DPI
 
     if is_blank(image):
@@ -252,7 +262,7 @@ def validate_pdf(path, pages):
                 continue
             extracted = Counter(word.casefold() for word in page.get_text().split())
             if sum((expected & extracted).values()) / expected.total() < 0.95:
-                raise ReviewRequired("Проверка PDF выявила потерю текста", page=page.number + 1)
+                raise LocalRecognitionFailed("Проверка PDF выявила потерю текста", page=page.number + 1)
 
 
 def build_result(source, staging, engine_metadata, recognize, font):
@@ -304,7 +314,138 @@ def build_result(source, staging, engine_metadata, recognize, font):
     except (ReviewRequired, OSError, RuntimeError, ValueError, Image.DecompressionBombError) as error:
         details = error.details if isinstance(error, ReviewRequired) else {}
         details = dict(page=page_number, source_sha256=digest) | details
+        error_class = type(error) if isinstance(error, LocalRecognitionFailed) else ReviewRequired
+        raise error_class(str(error), **details) from error
+
+
+def cloud_image_input(source_image, count):
+    if count > MAX_PAGES:
+        raise YandexRejected('Файл превышает лимит Vision OCR в 200 страниц')
+    first = read_image_frame(source_image, 0)
+    if count == 1:
+        if first.width * first.height > MAX_IMAGE_PIXELS:
+            raise YandexRejected('Изображение превышает лимит Vision OCR в 20 мегапикселей')
+        buffer = io.BytesIO()
+        first.save(buffer, format='PNG')
+        return buffer.getvalue(), 'image/png'
+    with pdf.open() as document:
+        add_scan_page(document, first, DPI, [], None)
+        for index in range(1, count):
+            add_scan_page(document, read_image_frame(source_image, index), DPI, [], None)
+        return document.tobytes(garbage=3, deflate=True, no_new_id=True), 'application/pdf'
+
+
+def cloud_page(annotation, image, model):
+    lines = [line for block in annotation.get('blocks', []) for line in block.get('lines', [])]
+    text = annotation.get('fullText') or annotation.get('full_text') or '\n'.join(
+        line.get('text', '') or ' '.join(word['text'] for word in line.get('words', [])) for line in lines
+    )
+    text = text.strip()
+    details = dict(method='ocr', engine='Yandex Vision OCR', model=model, text=text, rotation_clockwise=0)
+    if model == 'table':
+        details['tables'] = annotation.get('tables', [])
+    if not any(character.isalnum() for character in text):
+        if is_blank(image):
+            return [], dict(details, method='blank', text='')
+        raise ReviewRequired('Vision OCR не нашёл читаемый текст на непустой странице')
+
+    scale_x = image.width / int(annotation['width'])
+    scale_y = image.height / int(annotation['height'])
+    words = []
+    for line in lines:
+        for word in line.get('words', []):
+            value = word['text'].strip()
+            if not value:
+                continue
+            box = word.get('boundingBox') or word.get('bounding_box')
+            if not box or not box.get('vertices'):
+                raise ReviewRequired('Vision OCR не вернул координаты слова')
+            vertices = box['vertices']
+            x = [float(vertex.get('x', 0)) * scale_x for vertex in vertices]
+            y = [float(vertex.get('y', 0)) * scale_y for vertex in vertices]
+            words.append((value, (min(x), min(y), max(x) - min(x), max(y) - min(y)), None))
+    if not words:
+        raise ReviewRequired('Vision OCR не вернул координаты слов')
+    return words, details
+
+
+def build_cloud_result(source, staging, metadata, font, cloud, local_error, expected_sha=None,
+                       response_directory=None):
+    model = 'table' if isinstance(local_error, LocalOrientationFailed) else 'page'
+    digest = local_error.details['source_sha256']
+    if expected_sha is not None and digest != expected_sha:
+        raise OSError('SHA-256 оригинала отличается от данных Приёмщика')
+    with source.open('rb') as file:
+        content = file.read(MAX_FILE_SIZE + 1)
+        if len(content) > MAX_FILE_SIZE:
+            file.seek(0)
+            current_sha = hashlib.file_digest(file, 'sha256').hexdigest()
+        else:
+            current_sha = hashlib.sha256(content).hexdigest()
+    if current_sha != digest:
+        raise OSError('Исходный файл изменился до отправки в Vision OCR')
+    if len(content) > MAX_FILE_SIZE:
+        raise ReviewRequired('Файл превышает лимит Vision OCR в 10 МБ', **local_error.details)
+
+    suffix = source.suffix.lower()
+    is_pdf = suffix == '.pdf'
+    original = pdf.open(stream=content, filetype='pdf') if is_pdf else Image.open(io.BytesIO(content))
+    languages = [VISION_LANGUAGES[language] for language in metadata['languages']]
+    page_number = None
+    try:
+        with original, pdf.open() as output:
+            count = len(original) if is_pdf else getattr(original, 'n_frames', 1)
+            if is_pdf:
+                payload, mime_type = content, 'application/pdf'
+            elif count == 1 and suffix in VISION_IMAGE_TYPES:
+                if original.width * original.height > MAX_IMAGE_PIXELS:
+                    raise YandexRejected('Изображение превышает лимит Vision OCR в 20 мегапикселей')
+                payload, mime_type = content, VISION_IMAGE_TYPES[suffix]
+            else:
+                payload, mime_type = cloud_image_input(original, count)
+            annotations = cloud.recognize(payload, mime_type, count, languages, model=model)
+            if response_directory is not None:
+                response_directory.mkdir(exist_ok=True)
+                write_diagnostic(response_directory / 'yandex-response.json', annotations)
+            pages = []
+            for index, annotation in enumerate(annotations):
+                page_number = index + 1
+                if is_pdf:
+                    image, dpi = render_scan(original[index])
+                else:
+                    image, dpi = read_image_frame(original, index), DPI
+                words, details = cloud_page(annotation, image, model)
+                add_scan_page(output, image, dpi, words, font)
+                pages.append(dict(page=page_number, **details))
+            page_number = None
+            pdf_path = staging / 'searchable.pdf'
+            output.subset_fonts()
+            output.save(pdf_path, garbage=3, deflate=True)
+        validate_pdf(pdf_path, pages)
+    except YandexRejected as error:
+        raise ReviewRequired(str(error), **local_error.details) from error
+    except ReviewRequired as error:
+        details = dict(source_sha256=digest, page=page_number) | error.details
         raise ReviewRequired(str(error), **details) from error
+    except (KeyError, TypeError, ZeroDivisionError, ValueError) as error:
+        raise YandexUnavailable('Не удалось обработать координаты Vision OCR') from error
+
+    with source.open('rb') as file:
+        if hashlib.file_digest(file, 'sha256').hexdigest() != digest:
+            raise OSError('Исходный файл изменился во время распознавания Vision OCR')
+    return dict(schema_version=1, source=source.name, source_sha256=digest, page_count=len(pages),
+                pages=pages, engine='Yandex Vision OCR', model=model, languages=languages,
+                local_failure=dict(page=local_error.details.get('page'), reason=str(local_error)))
+
+
+def build_with_fallback(source, staging, metadata, recognize, font, cloud=None, expected_sha=None,
+                        response_directory=None):
+    try:
+        return build_result(source, staging, metadata, recognize, font)
+    except LocalRecognitionFailed as error:
+        if cloud is None:
+            raise
+        return build_cloud_result(source, staging, metadata, font, cloud, error, expected_sha, response_directory)
 
 
 def legacy_revisions(directory, filenames):
@@ -333,46 +474,67 @@ def staging_directory(directory):
             shutil.rmtree(staging)
 
 
-def publish_revision(staging, directory, manifests, occupied):
+def ocr_directory(directory):
     result_dir = directory / "ocr_data"
     result_dir.mkdir(exist_ok=True)
     if result_dir.resolve() != directory.resolve() / "ocr_data":
         raise OSError("Папка ocr_data перенаправлена в другое место")
-    for revision in range(1, MAX_REVISION + 1):
+    return result_dir
+
+
+def begin_revision(directory, occupied, attempt):
+    result_dir = ocr_directory(directory)
+    numbered = (int(path.name) for path in result_dir.iterdir()
+                if path.name.isascii() and path.name.isdecimal())
+    revision = max(max(numbered, default=0), max(occupied, default=0)) + 1
+    while True:
         destination = result_dir / str(revision)
-        if revision in occupied or destination.exists() or destination.is_symlink():
-            continue
-        for subdirectory, manifest in manifests:
-            write_json(staging / subdirectory / "pages.json", dict(manifest, revision=revision))
         try:
-            staging.rename(destination)
-        except OSError as error:
-            if error.errno not in (errno.EEXIST, errno.ENOTEMPTY):
-                raise
-            # Another process can publish the same revision while this one is being prepared.
+            destination.mkdir()
+        except FileExistsError:
+            revision += 1
         else:
-            return revision, destination
-    raise RevisionLimitReached(f"В ocr_data заняты все номера ревизий от 1 до {MAX_REVISION}")
+            break
+    write_diagnostic(destination / 'attempt.json', dict(attempt, status='processing', revision=revision))
+    return revision, destination
 
 
-def run_file(source, output_dir, engine_metadata, recognize, font):
-    diagnostic = output_dir / f"{source.name}.review.json"
-    manifest = None
+def finish_revision(destination, revision, attempt):
+    write_diagnostic(destination / 'attempt.json', dict(attempt, revision=revision))
+
+
+def publish_file(staging, destination, revision, manifest):
+    destination.mkdir(exist_ok=True)
+    write_json(staging / 'pages.json', dict(manifest, revision=revision))
+    (staging / 'searchable.pdf').replace(destination / 'searchable.pdf')
+    (staging / 'pages.json').replace(destination / 'pages.json')
+
+
+def run_file(source, output_dir, engine_metadata, recognize, font, cloud=None):
+    context = {'source': source.name}
     try:
-        with staging_directory(output_dir) as staging:
-            manifest = build_result(source, staging, engine_metadata, recognize, font)
-            occupied = legacy_revisions(output_dir, [source.name])
-            revision, destination = publish_revision(staging, output_dir, [(Path("."), manifest)], occupied)
-    except ReviewRequired as error:
-        details = dict(page=None, source_sha256=manifest["source_sha256"] if manifest else None) | error.details
-        write_diagnostic(diagnostic, dict(status="review_required", source=str(source),
-                                         reason=str(error), **details))
-        page = details["page"]
-        label = f", страница {page}" if page else ""
-        print(f"Требуется проверка: {source.name}{label}. {error}. Диагностика: {diagnostic}")
+        revision, destination = begin_revision(output_dir, legacy_revisions(output_dir, [source.name]), context)
+        try:
+            with staging_directory(destination) as staging:
+                manifest = build_with_fallback(source, staging, engine_metadata, recognize, font, cloud,
+                                               response_directory=destination)
+                publish_file(staging, destination, revision, manifest)
+        except ReviewRequired as error:
+            cause = error.__cause__
+            status = ('temporary_error' if isinstance(cause, OSError) and not isinstance(cause, UnidentifiedImageError)
+                      else 'needs_review')
+            finish_revision(destination, revision, dict(context, status=status, reason=str(error), **error.details))
+            print(f"{source.name}: {status}, ревизия {revision}. {error}")
+            return None
+        except (OSError, ValueError, RuntimeError) as error:
+            finish_revision(destination, revision, dict(context, status='temporary_error', reason=str(error)))
+            print(f"Ошибка обработки: {source.name}, ревизия {revision}. {error}", file=sys.stderr)
+            return None
+        finish_revision(destination, revision, dict(context, status='succeeded'))
+    except OSError as error:
+        print(f"Ошибка обработки: {source.name}. {error}", file=sys.stderr)
         return None
 
-    diagnostic.unlink(missing_ok=True)
     print(f"Готово, ревизия {revision}: {destination}")
     return destination
 
@@ -414,7 +576,12 @@ def main():
     parser.add_argument("--tessdata", type=Path, default=Path(os.environ.get("TESSDATA_PREFIX") or "tessdata"),
                         help="папка с моделями Tesseract")
     parser.add_argument("--language", choices=("rus+eng", "rus", "eng"), default="rus+eng")
+    parser.add_argument("--yandex-fallback", action="store_true", help="передать весь файл в Vision OCR при отказе Tesseract")
     args = parser.parse_args()
+    try:
+        cloud = VisionOCR.from_configuration() if args.yandex_fallback else None
+    except ValueError as error:
+        parser.error(str(error))
     sources = parse_inputs(parser, args.inputs, args.output)
     missing = [name for name in [*args.language.split("+"), "osd"]
                if not (args.tessdata / f"{name}.traineddata").is_file()]
@@ -429,7 +596,7 @@ def main():
           tesserocr.PyTessBaseAPI(path=models, lang="osd", psm=tesserocr.PSM.OSD_ONLY) as orientation):
         recognize = partial(recognize_scan, engine=engine, orientation_engine=orientation)
         metadata = tesseract_metadata(args.language)
-        success = [run_file(source, args.output or source.parent, metadata, recognize, font)
+        success = [run_file(source, args.output or source.parent, metadata, recognize, font, cloud)
                    for source in sources]
     return 0 if all(success) else 2
 
