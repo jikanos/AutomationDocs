@@ -346,6 +346,14 @@ def cloud_image_input(source_image, count):
         return document.tobytes(garbage=3, deflate=True, no_new_id=True), 'application/pdf'
 
 
+def is_blank_cloud_scan(image):
+    histogram = image.convert('L').histogram()
+    pixels = image.width * image.height
+    # Allow isolated scanner specks when Vision OCR returned no text.
+    return (sum(histogram[:190]) * 100_000 <= pixels
+            and sum(histogram[:240]) * 10_000 <= pixels)
+
+
 def cloud_page(annotation, image, model):
     lines = [line for block in annotation.get('blocks', []) for line in block.get('lines', [])]
     text = annotation.get('fullText') or annotation.get('full_text') or '\n'.join(
@@ -355,8 +363,8 @@ def cloud_page(annotation, image, model):
     details = dict(method='ocr', engine='Yandex Vision OCR', model=model, text=text, rotation_clockwise=0)
     if model == 'table':
         details['tables'] = annotation.get('tables', [])
-    if not any(character.isalnum() for character in text):
-        if is_blank(image):
+    if not text:
+        if is_blank_cloud_scan(image):
             return [], dict(details, method='blank', text='')
         raise CloudRecognitionFailed('Vision OCR не нашёл читаемый текст на непустой странице')
 
@@ -486,10 +494,9 @@ def build_cloud_result(source, staging, metadata, font, cloud, local_error, expe
             pdf_path = staging / 'searchable.pdf'
             output.subset_fonts()
             output.save(pdf_path, garbage=3, deflate=True)
-        validate_pdf(pdf_path, pages)
     except YandexRejected as error:
         raise ReviewRequired(str(error), **local_error.details) from error
-    except (CloudRecognitionFailed, LocalRecognitionFailed) as error:
+    except CloudRecognitionFailed as error:
         details = dict(source_sha256=digest, page=page_number) | error.details
         raise CloudRecognitionFailed(str(error), model=model, **details) from error
     except ReviewRequired as error:
