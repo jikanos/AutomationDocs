@@ -3,6 +3,7 @@
 import base64
 import json
 import time
+from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -57,7 +58,7 @@ class VisionOCR:
             if status in (400, 413, 415, 422):
                 raise YandexRejected(message) from None
             raise YandexUnavailable(message) from None
-        except (OSError, UnicodeError) as error:
+        except (HTTPException, OSError, UnicodeError) as error:
             cause = error.reason if isinstance(error, URLError) else error
             detail = str(cause)
             for secret in (self.headers['Authorization'].removeprefix('Api-Key '), self.headers['x-folder-id']):
