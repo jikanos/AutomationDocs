@@ -7,9 +7,11 @@ import os
 import re
 import sys
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from itertools import islice
+from multiprocessing import get_context
 from pathlib import Path
 from tempfile import mkstemp
 from uuid import uuid4
@@ -44,15 +46,23 @@ class CloudBatchLimitReached(RuntimeError):
 
 
 class CloudBatch:
-    def __init__(self, client, limit=CLOUD_BATCH_LIMIT):
+    def __init__(self, client, limit=CLOUD_BATCH_LIMIT, submissions=None, *, retry_finished=False):
         self.client = client
         self.limit = limit
-        self.uploaded_files = set()
-        self.requests = 0
+        self.submissions = [] if submissions is None else submissions
+        self.retry_finished = retry_finished
+
+    @property
+    def uploaded_files(self):
+        return set(self.submissions)
+
+    @property
+    def requests(self):
+        return len(self.submissions)
 
     @property
     def remaining(self):
-        return self.limit - len(self.uploaded_files)
+        return None if self.limit is None else self.limit - len(self.uploaded_files)
 
     def claim(self, sources, source, restart=False):
         now = datetime.now(timezone.utc)
@@ -61,15 +71,18 @@ class CloudBatch:
         if (restart and (previous or {}).get('status') == 'processing' and available_at
                 and available_at.replace(tzinfo=timezone.utc) > now):
             raise SourceChanged('Облачная попытка по материалу ещё выполняется')
-        attempt = dict({} if restart else previous or {}, status='processing', token=uuid4().hex,
+        retry_models = self.retry_finished and (previous or {}).get('status') == 'needs_review'
+        attempt = dict({} if restart or retry_models else previous or {}, status='processing', token=uuid4().hex,
                        available_at=now + CLOUD_LEASE)
+        if retry_models and 'local_failure' in previous:
+            attempt['local_failure'] = previous['local_failure']
         attempt.setdefault('local_failure', source.get('ocr_last_attempt', {}))
         selector = unchanged_source(source)
         selector['ocr_cloud_attempt'] = previous if previous is not None else {'$exists': False}
         result = sources.update_one(selector, {'$set': {'ocr_cloud_attempt': attempt}})
         if not result.matched_count:
             raise SourceChanged('Материал уже взят другой копией Worker')
-        return dict(source, ocr_cloud_attempt=attempt, _cloud_token=attempt['token'])
+        return dict(source, ocr_cloud_attempt=attempt, _cloud_token=attempt['token'], _retry_cloud_models=retry_models)
 
 
 class CloudMaterial:
@@ -81,24 +94,28 @@ class CloudMaterial:
         self.directory = directory
         self.operations = source['ocr_cloud_attempt'].get('operations', {})
         self.cache_paths = set()
+        self.retry_models = source.get('_retry_cloud_models', False)
         self.filename = None
 
     def recognize(self, content, mime_type, page_count, languages, model):
         key = hashlib.sha256(content).hexdigest() + '_' + model
         cache = worker.ocr_directory(self.directory) / f'.yandex-{key}.json'
-        self.cache_paths.add(cache)
         if cache.is_symlink():
             raise OSError('Файл кэша Vision OCR перенаправлен в другое место')
+        if self.retry_models and cache not in self.cache_paths:
+            cache.unlink(missing_ok=True)
+        self.cache_paths.add(cache)
         if cache.is_file():
             print(f'source {self.source_id}: {self.filename} — Yandex {model}, сохранённый результат')
             return json.loads(cache.read_text(encoding='utf-8'))
 
         def before_submit():
             file_key = (self.source_id, self.filename)
-            if not self.batch.remaining and file_key not in self.batch.uploaded_files:
-                raise CloudBatchLimitReached
-            self.batch.uploaded_files.add(file_key)
-            self.batch.requests += 1
+            if self.batch.limit is not None:
+                uploaded = self.batch.uploaded_files
+                if len(uploaded) >= self.batch.limit and file_key not in uploaded:
+                    raise CloudBatchLimitReached
+            self.batch.submissions.append(file_key)
             print(f'source {self.source_id}: {self.filename} — Yandex {model}, страниц: {page_count}', flush=True)
 
         def save_operation(operation_id):
@@ -169,7 +186,8 @@ def decrypt_windows_uri(encrypted):
         release(plain.data)
 
 
-def eligible_sources(sources, source_id, rerun, limit, cloud_queue=False):
+def eligible_sources(sources, source_id, rerun, limit, cloud_queue=False, *, after_id=None, through_id=None,
+                     retry_finished=False):
     query = {"receipt_result.files.0": {"$exists": True}}
     if cloud_queue:
         query.update({
@@ -180,18 +198,33 @@ def eligible_sources(sources, source_id, rerun, limit, cloud_queue=False):
                     {"ocr_cloud_attempt.status": {"$in": ["processing", "deferred", "temporary_error"]},
                      "ocr_cloud_attempt.available_at": {"$lte": datetime.now(timezone.utc)}}],
         })
+        if retry_finished:
+            query['$or'].append({'ocr_cloud_attempt.status': 'needs_review',
+                                 'ocr_last_attempt.status': 'needs_review', 'ocr_last_attempt.model': 'table'})
     elif not rerun:
         query.update({"ocr_result_id": {"$exists": False},
                       "ocr_last_attempt.status": {"$ne": "needs_review"},
                       "ocr_cloud_attempt.status": {"$nin": ["processing", "deferred", "temporary_error"]}})
     if source_id is not None:
         query["_id"] = source_id
+    elif through_id is not None:
+        query['_id'] = {'$lte': through_id}
+        if after_id is not None:
+            query['_id']['$gt'] = after_id
     with sources.find(query, PROJECTION).sort("_id", 1) as cursor:
         supported = (source for source in cursor if all(
             isinstance(file.get("filename"), str) and Path(file["filename"]).suffix.lower() in worker.EXTENSIONS
             for file in source["receipt_result"]["files"]
         ))
         return list(islice(supported, limit))
+
+
+def eligible_source_batches(sources, through_id, batch_size, cloud_queue=False):
+    after_id = None
+    while batch := eligible_sources(sources, None, False, batch_size, cloud_queue, after_id=after_id,
+                                    through_id=through_id, retry_finished=cloud_queue):
+        yield batch
+        after_id = batch[-1]['_id']
 
 
 def source_files(root, source):
@@ -379,26 +412,95 @@ def run_source(db, root, source, metadata, recognize, font, cloud=None):
     return status
 
 
-def run_cloud_queue(db, root, sources, metadata, recognize, font, client, restart=False, limit=CLOUD_BATCH_LIMIT):
-    batch = CloudBatch(client, limit)
+def run_cloud_material(db, root, source, metadata, recognize, font, batch, restart=False):
+    try:
+        directory, _ = source_files(root, source)
+        check_archive_access(directory, write=True)
+        claimed = batch.claim(db.sources, source, restart=restart)
+    except (OSError, ValueError, KeyError, SourceChanged) as error:
+        print(f"source {source['_id']}: {error}", file=sys.stderr)
+        return 'temporary_error'
+    cloud = CloudMaterial(batch, db.sources, claimed, directory)
+    status = run_source(db, root, claimed, metadata, recognize, font, cloud)
+    cloud.finish(status)
+    return status
+
+
+def report_cloud_batch(batch):
+    print(f'Файлов отправлено в Yandex Vision OCR: {len(batch.uploaded_files)}, запросов: {batch.requests}')
+
+
+def run_cloud_queue(db, root, sources, metadata, recognize, font, client, restart=False, limit=CLOUD_BATCH_LIMIT,
+                    *, retry_finished=False):
+    batch = CloudBatch(client, limit, retry_finished=retry_finished)
     outcomes = []
     for source in sources:
-        if not batch.remaining:
+        if batch.remaining == 0:
             break
-        try:
-            directory, _ = source_files(root, source)
-            check_archive_access(directory, write=True)
-            claimed = batch.claim(db.sources, source, restart=restart)
-        except (OSError, ValueError, KeyError, SourceChanged) as error:
-            print(f"source {source['_id']}: {error}", file=sys.stderr)
-            outcomes.append('temporary_error')
-            continue
-        cloud = CloudMaterial(batch, db.sources, claimed, directory)
-        status = run_source(db, root, claimed, metadata, recognize, font, cloud)
-        cloud.finish(status)
-        outcomes.append(status)
-    print(f'Файлов отправлено в Yandex Vision OCR: {len(batch.uploaded_files)}, запросов: {batch.requests}')
+        outcomes.append(run_cloud_material(db, root, source, metadata, recognize, font, batch, restart))
+    report_cloud_batch(batch)
     return outcomes
+
+
+def run_cloud_process(source, *, uri, database, root, models, limit, submissions, submit_lock, next_sync_start,
+                      retry_finished):
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            stream.reconfigure(encoding='utf-8', write_through=True)
+    cloud = worker.VisionOCR.from_configuration(submit_lock=submit_lock, next_sync_start=next_sync_start)
+    batch = CloudBatch(cloud, limit, submissions, retry_finished=retry_finished)
+    tesseract = worker.tesserocr
+    with (MongoClient(uri, serverSelectionTimeoutMS=8000, appname='AutomationDocs OCR Worker') as client,
+          tesseract.PyTessBaseAPI(path=models, lang=LANGUAGE, psm=tesseract.PSM.AUTO) as engine,
+          tesseract.PyTessBaseAPI(path=models, lang='osd', psm=tesseract.PSM.OSD_ONLY) as orientation):
+        recognize = partial(worker.recognize_scan, engine=engine, orientation_engine=orientation)
+        return run_cloud_material(client[database], root, source, worker.tesseract_metadata(LANGUAGE), recognize,
+                                  worker.ocr_font(), batch)
+
+
+def run_parallel_cloud_queue(uri, database, root, sources, models, limit, workers, *, retry_finished=False):
+    # PyMuPDF documents and Tesseract engines belong to separate processes.
+    context = get_context('spawn')
+    with context.Manager() as manager:
+        submissions = manager.list()
+        run_material = partial(run_cloud_process, uri=uri, database=database, root=root, models=models, limit=limit,
+                               submissions=submissions, submit_lock=manager.Lock(),
+                               next_sync_start=manager.Value('d', 0.0), retry_finished=retry_finished)
+        with ProcessPoolExecutor(max_workers=workers, mp_context=context) as executor:
+            pending = {executor.submit(run_material, source): index for index, source in enumerate(sources)}
+            outcomes = [None] * len(pending)
+            for completed, result in enumerate(as_completed(pending), 1):
+                outcomes[pending[result]] = result.result()
+                print(f'Завершено в параллельной очереди Vision OCR: {completed} из {len(pending)}', flush=True)
+        report_cloud_batch(CloudBatch(None, limit, submissions))
+    return outcomes
+
+
+def run_all_queues(db, uri, root, models, metadata, recognize, font, cloud, local_batch_size, cloud_workers):
+    # Bound the run to materials already in the archive. A failed material is attempted once per queue.
+    last = db.sources.find_one({'receipt_result.files.0': {'$exists': True}}, {'_id': 1}, sort=[('_id', -1)])
+    outcomes = {}
+    if last is not None:
+        through_id = last['_id']
+        for batch in eligible_source_batches(db.sources, through_id, local_batch_size):
+            print(f'Локальная очередь: материалов в партии {len(batch)}', flush=True)
+            for source in batch:
+                outcomes[source['_id']] = run_source(db, root, source, metadata, recognize, font)
+        if cloud is not None:
+            for batch in eligible_source_batches(db.sources, through_id, CLOUD_BATCH_LIMIT, cloud_queue=True):
+                print(f'Очередь Яндекса: материалов в партии {len(batch)}', flush=True)
+                parallel = min(cloud_workers, len(batch))
+                if parallel > 1:
+                    print(f'Параллельных материалов в Vision OCR: {parallel}', flush=True)
+                    statuses = run_parallel_cloud_queue(uri, db.name, root, batch, models, None, parallel,
+                                                        retry_finished=True)
+                else:
+                    statuses = run_cloud_queue(db, root, batch, metadata, recognize, font, cloud, limit=None,
+                                               retry_finished=True)
+                outcomes.update((source['_id'], status) for source, status in zip(batch, statuses, strict=True))
+    summary = Counter(outcomes.values())
+    print('Итог запуска:', json.dumps(summary, ensure_ascii=False))
+    return 0 if set(summary).issubset({'succeeded'}) else 2
 
 
 def main():
@@ -410,14 +512,19 @@ def main():
     parser.add_argument("--tessdata", type=Path, required=True)
     parser.add_argument("--limit", type=int, default=1)
     parser.add_argument("--total-limit", type=int, help="общий лимит материалов за один запуск")
+    parser.add_argument('--all', action='store_true', help='обработать всю доступную очередь на момент запуска')
+    parser.add_argument('--cloud-workers', type=int, choices=(1, 2, 3, 4), default=1,
+                        help='число параллельных материалов в очереди Vision OCR')
     parser.add_argument("--source-id", type=int)
     parser.add_argument("--rerun", action="store_true", help="явно повторить OCR выбранного source")
     parser.add_argument("--yandex-fallback", action="store_true",
-                        help="после локальной очереди передать до 10 проблемных файлов в Vision OCR")
+                        help="после локальной очереди запустить Vision OCR (до 10 файлов без --all)")
     parser.add_argument("--check-archive", action="store_true", help="проверить доступ к архиву и завершить запуск")
     args = parser.parse_args()
     if args.limit < 1 or (args.total_limit is not None and args.total_limit < 1) or (args.rerun and args.source_id is None):
         parser.error("Лимит должен быть положительным. Для --rerun нужен --source-id.")
+    if args.all and (args.total_limit is not None or args.source_id is not None):
+        parser.error('--all нельзя использовать вместе с --total-limit или --source-id.')
     try:
         root = args.archive_root.resolve()
         check_archive_access(root, write=True)
@@ -442,16 +549,20 @@ def main():
     try:
         with MongoClient(uri, serverSelectionTimeoutMS=8000, appname="AutomationDocs OCR Worker") as client:
             db = client[args.database]
-            local_limit = min(args.limit, args.total_limit) if args.total_limit is not None else args.limit
-            sources = eligible_sources(db.sources, args.source_id, args.rerun, local_limit)
-            print(f"Выбрано материалов: {len(sources)}")
             queue_enabled = cloud is not None and args.source_id is None
-            if not sources and not queue_enabled:
-                return 0
+            if not args.all:
+                local_limit = min(args.limit, args.total_limit) if args.total_limit is not None else args.limit
+                sources = eligible_sources(db.sources, args.source_id, args.rerun, local_limit)
+                print(f"Выбрано материалов: {len(sources)}")
+                if not sources and not queue_enabled:
+                    return 0
             with (tesseract.PyTessBaseAPI(path=models, lang=LANGUAGE, psm=tesseract.PSM.AUTO) as engine,
                   tesseract.PyTessBaseAPI(path=models, lang="osd", psm=tesseract.PSM.OSD_ONLY) as orientation):
                 recognize = partial(worker.recognize_scan, engine=engine, orientation_engine=orientation)
                 metadata, font = worker.tesseract_metadata(LANGUAGE), worker.ocr_font()
+                if args.all:
+                    return run_all_queues(db, uri, root, models, metadata, recognize, font, cloud,
+                                          args.limit, args.cloud_workers)
                 outcomes = [run_source(db, root, source, metadata, recognize, font)
                             for source in sources]
                 if cloud and args.source_id is not None and outcomes == ['needs_review']:
@@ -469,8 +580,14 @@ def main():
                         if limit:
                             pending = eligible_sources(db.sources, None, False, limit, cloud_queue=True)
                             print(f'Выбрано проблемных материалов: {len(pending)}')
-                            outcomes.extend(run_cloud_queue(db, root, pending, metadata, recognize, font, cloud,
-                                                            limit=limit))
+                            parallel = min(args.cloud_workers, len(pending))
+                            if parallel > 1:
+                                print(f'Параллельных материалов в Vision OCR: {parallel}', flush=True)
+                                outcomes.extend(run_parallel_cloud_queue(uri, args.database, root, pending,
+                                                                         models, limit, parallel))
+                            else:
+                                outcomes.extend(run_cloud_queue(db, root, pending, metadata, recognize, font, cloud,
+                                                                limit=limit))
                         else:
                             print('Достигнут общий лимит материалов. Очередь Яндекса отложена.')
                     print('Итог запуска:', json.dumps(Counter(outcomes), ensure_ascii=False))

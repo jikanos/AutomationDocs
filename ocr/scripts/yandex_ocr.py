@@ -3,6 +3,7 @@
 import base64
 import json
 import time
+from contextlib import nullcontext
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
@@ -28,23 +29,25 @@ class YandexRejected(ValueError):
 
 
 class VisionOCR:
-    def __init__(self, api_key, folder_id):
+    def __init__(self, api_key, folder_id, *, submit_lock=None, next_sync_start=None):
         self.headers = {
             'Authorization': f'Api-Key {api_key}',
             'x-folder-id': folder_id,
             'x-data-logging-enabled': 'false',
             'Content-Type': 'application/json',
         }
+        self.submit_lock = nullcontext() if submit_lock is None else submit_lock
+        self.next_sync_start = next_sync_start
 
     @classmethod
-    def from_configuration(cls):
+    def from_configuration(cls, *, submit_lock=None, next_sync_start=None):
         try:
             credentials = configured_credentials()
         except OSError as error:
             raise ValueError('Не удалось открыть хранилище учётных данных Windows для Vision OCR') from error
         if not credentials:
             raise ValueError('Для --yandex-fallback настройте учётные данные Vision OCR')
-        return cls(*credentials)
+        return cls(*credentials, submit_lock=submit_lock, next_sync_start=next_sync_start)
 
     def request(self, url, *, stage, body=None, timeout=30):
         request = Request(url, data=body, headers=self.headers)
@@ -68,6 +71,24 @@ class VisionOCR:
             raise YandexUnavailable(f'Vision OCR — {stage} (тайм-аут {timeout:g} с): '
                                     f'{type(cause).__name__}: {detail}') from None
 
+    def submit(self, body, page_count, before_submit, on_operation):
+        synchronous = page_count == 1
+        method = 'recognizeText' if synchronous else 'recognizeTextAsync'
+        with self.submit_lock:
+            if synchronous and self.next_sync_start is not None:
+                delay = self.next_sync_start.value - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+            if before_submit is not None:
+                before_submit()
+            if synchronous and self.next_sync_start is not None:
+                self.next_sync_start.value = time.monotonic() + 1
+            response = json.loads(self.request(OCR_URL + method, stage=f'отправка {method}',
+                                               body=body, timeout=SUBMIT_TIMEOUT))
+            if not synchronous and on_operation is not None and isinstance(response.get('id'), str):
+                on_operation(response['id'])
+            return response
+
     def recognize(self, content, mime_type, page_count, languages, model='page', *,
                   operation_id=None, on_operation=None, before_submit=None):
         if len(content) > MAX_FILE_SIZE or page_count > MAX_PAGES:
@@ -82,19 +103,9 @@ class VisionOCR:
         try:
             if operation_id is not None:
                 rows = self.get_pages({'id': operation_id})
-            elif page_count == 1:
-                if before_submit is not None:
-                    before_submit()
-                rows = [json.loads(self.request(OCR_URL + 'recognizeText', stage='отправка recognizeText',
-                                                body=body, timeout=SUBMIT_TIMEOUT))]
             else:
-                if before_submit is not None:
-                    before_submit()
-                operation = json.loads(self.request(OCR_URL + 'recognizeTextAsync', stage='отправка recognizeTextAsync',
-                                                    body=body, timeout=SUBMIT_TIMEOUT))
-                if on_operation is not None and isinstance(operation.get('id'), str):
-                    on_operation(operation['id'])
-                rows = self.get_pages(operation)
+                response = self.submit(body, page_count, before_submit, on_operation)
+                rows = [response] if page_count == 1 else self.get_pages(response)
 
             pages = {}
             for row in rows:
