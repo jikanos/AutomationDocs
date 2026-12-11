@@ -4,10 +4,15 @@ import hashlib
 import json
 import mimetypes
 import os
+import re
 import sys
+from contextlib import closing
 from dataclasses import dataclass
 from email import policy
 from email.parser import BytesParser
+from email.utils import formatdate
+from http.client import HTTPSConnection
+from urllib.parse import quote, urlencode
 
 GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 
@@ -127,6 +132,71 @@ class Gmail:
         return (part for part in mime_parts(message["payload"]) if part.get("filename"))
 
 
+STORAGE_HOST = "storage.yandexcloud.net"
+
+
+def storage_key(message_id, index, filename):
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", message_id):
+        raise ReceiverError("unexpected Gmail message ID")
+    name = re.sub(r"[/\\\x00-\x1f\x7f]", "_", filename)
+    return f"gmail/{message_id}/{index:04d}-{name}"
+
+
+class ObjectStorage:
+    def __init__(self, bucket, iam_token):
+        if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket):
+            raise ReceiverError("invalid Object Storage bucket name")
+        if not iam_token:
+            raise ReceiverError("missing IAM token from the Cloud Functions service account")
+        self.bucket = bucket
+        self.iam_token = iam_token
+
+    def request_headers(self):
+        return {"Authorization": f"Bearer {self.iam_token}", "Date": formatdate(usegmt=True)}
+
+    def store_and_verify(self, key, attachment, source_sha256):
+        if len(key.encode("utf-8")) > 1024:
+            raise ReceiverError("Object Storage key exceeds 1024 bytes")
+        path = "/" + self.bucket + "/" + quote(key, safe="/")
+        headers = self.request_headers()
+        headers.update({
+            "Content-Type": attachment.mime_type,
+            "If-None-Match": "*",
+            "Content-MD5": base64.b64encode(
+                hashlib.md5(attachment.data, usedforsecurity=False).digest()
+            ).decode("ascii"),
+        })
+        with closing(HTTPSConnection(STORAGE_HOST, timeout=25)) as connection:
+            connection.request("PUT", path, body=attachment.data, headers=headers)
+            with connection.getresponse() as response:
+                if response.status not in (200, 412):
+                    raise ReceiverError(f"Object Storage PUT returned HTTP {response.status}")
+                reused = response.status == 412
+                version_id = None if reused else response.getheader("X-Amz-Version-Id")
+        if version_id and version_id != "null":
+            path += "?" + urlencode({"versionId": version_id})
+
+        checksum = hashlib.sha256()
+        size = 0
+        with closing(HTTPSConnection(STORAGE_HOST, timeout=25)) as connection:
+            connection.request("GET", path, headers=self.request_headers())
+            with connection.getresponse() as response:
+                if response.status != 200:
+                    raise ReceiverError(f"Object Storage GET returned HTTP {response.status}")
+                version_id = response.getheader("X-Amz-Version-Id") or version_id
+                while chunk := response.read(128 * 1024):
+                    size += len(chunk)
+                    if size > len(attachment.data):
+                        raise ReceiverError("Object Storage object size does not match Gmail")
+                    checksum.update(chunk)
+        saved_sha256 = checksum.hexdigest()
+        if size != len(attachment.data):
+            raise ReceiverError("Object Storage object size does not match Gmail")
+        if saved_sha256 != source_sha256:
+            raise ReceiverError("Object Storage SHA-256 does not match Gmail")
+        return {"sha256_saved": saved_sha256, "reused": reused, "version_id": version_id}
+
+
 def error_summary(error):
     from google.auth.exceptions import RefreshError
     from googleapiclient.errors import HttpError
@@ -149,11 +219,11 @@ def error_summary(error):
     return details
 
 
-def run(gmail, *, account, query, limit):
+def run(gmail, *, account, query, limit, storage=None):
     if gmail.account().casefold() != account:
         raise ReceiverError("connected Gmail account does not match the configured account")
     ids = gmail.message_ids(query, limit)
-    files_ok = files_failed = messages_failed = 0
+    files_ok = files_failed = messages_failed = files_verified = storage_failures = 0
     for message_id in ids:
         try:
             parts = list(gmail.attachment_parts(message_id))
@@ -162,7 +232,7 @@ def run(gmail, *, account, query, limit):
             report("gmail_message_failed", message_id=message_id, **error_summary(error))
             continue
         report("gmail_message_read", message_id=message_id, attachment_count=len(parts))
-        for part in parts:
+        for index, part in enumerate(parts, start=1):
             try:
                 attachment = gmail.download_attachment(message_id, part)
             except Exception as error:
@@ -171,14 +241,31 @@ def run(gmail, *, account, query, limit):
                        **error_summary(error))
                 continue
             files_ok += 1
+            source_sha256 = attachment.sha256
             report("gmail_attachment_read", message_id=message_id, filename=attachment.name,
-                   mime_type=attachment.mime_type, size_bytes=len(attachment.data), sha256=attachment.sha256)
+                   mime_type=attachment.mime_type, size_bytes=len(attachment.data), sha256=source_sha256)
+            if storage is not None:
+                key = None
+                try:
+                    key = storage_key(message_id, index, attachment.name)
+                    verified = storage.store_and_verify(key, attachment, source_sha256)
+                except Exception as error:
+                    storage_failures += 1
+                    report("storage_attachment_failed", message_id=message_id, object_key=key,
+                           filename=attachment.name, **error_summary(error))
+                    continue
+                files_verified += 1
+                report("storage_attachment_verified", message_id=message_id, bucket=storage.bucket,
+                       object_key=key, size_bytes=len(attachment.data), sha256_source=source_sha256, **verified)
     summary = {
-        "status": "failed" if files_failed or messages_failed else "ok",
+        "status": "failed" if files_failed or messages_failed or storage_failures else "ok",
         "messages_matched": len(ids),
         "messages_failed": messages_failed,
         "files_read": files_ok,
         "files_failed": files_failed,
+        "storage_enabled": storage is not None,
+        "files_verified": files_verified,
+        "storage_failures": storage_failures,
     }
     report("gmail_pilot_complete", **summary)
     return summary
@@ -204,7 +291,7 @@ def gmail_service():
     return build("gmail", "v1", http=http, cache_discovery=False)
 
 
-def execute_pilot():
+def execute_pilot(context=None):
     try:
         account = os.environ["RECEIVER_GMAIL_ACCOUNT"].strip().casefold()
         gmail_filter = os.environ.get("RECEIVER_GMAIL_QUERY", "").strip()
@@ -212,8 +299,11 @@ def execute_pilot():
         limit = int(os.environ.get("RECEIVER_LIMIT", "1"))
         if not account or not 1 <= limit <= 500:
             raise ReceiverError("Gmail account and a message limit between 1 and 500 are required")
+        bucket = os.environ.get("RECEIVER_STORAGE_BUCKET", "").strip()
+        token = (getattr(context, "token", None) or {}).get("access_token") if bucket else None
+        storage = ObjectStorage(bucket, token) if bucket else None
         with gmail_service() as service:
-            return run(Gmail(service), account=account, query=query, limit=limit)
+            return run(Gmail(service), account=account, query=query, limit=limit, storage=storage)
     except Exception as error:
         details = error_summary(error)
         report("gmail_pilot_failed", **details)
@@ -221,7 +311,7 @@ def execute_pilot():
 
 
 def handler(event, context):
-    result = execute_pilot()
+    result = execute_pilot(context)
     return {
         "statusCode": 200 if result["status"] == "ok" else 502,
         "headers": {"Content-Type": "application/json"},
