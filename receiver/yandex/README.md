@@ -1,6 +1,6 @@
-# Receiver — пилот Gmail в Yandex Serverless Containers
+# Receiver — пилот Gmail в Yandex Cloud
 
-Один запуск читает выбранные письма Gmail и скачивает байты вложений. Программа сверяет размер с метаданными Gmail и считает SHA‑256. Результат выводится структурированными событиями в журнал контейнера. Вложения обрабатываются в памяти.
+Один запуск читает выбранные письма Gmail и скачивает байты вложений. Программа сверяет размер с метаданными Gmail и считает SHA‑256. Результат выводится структурированными событиями в журнал запуска. Вложения обрабатываются в памяти.
 
 Первый пилот проверяет только чтение Gmail. Запись оригиналов в Yandex Object Storage и учёт в базе подключаются следующим этапом.
 
@@ -15,9 +15,17 @@
 | `RECEIVER_GMAIL_QUERY` | Дополнительный фильтр Gmail. Для пилота удобно указать фильтр на одно известное письмо. `has:attachment` добавляется автоматически. |
 | `RECEIVER_LIMIT` | Число писем в одном ручном вызове. По умолчанию 1. |
 
-Передайте секрет OAuth и refresh token через [Yandex Lockbox](https://yandex.cloud/ru/docs/serverless-containers/operations/lockbox-secret-transmit).
+Передайте секрет OAuth и refresh token через [Yandex Lockbox](https://yandex.cloud/ru/docs/lockbox/operations/serverless/functions).
 
-## Ручной прогон
+## Ручной прогон в Cloud Functions
+
+1. Упакуйте `receiver.py` и `requirements.txt` в ZIP-архив. Оба файла должны лежать в корне архива. Cloud Functions установит зависимости из `requirements.txt` при сборке. [Зависимости Python](https://yandex.cloud/ru/docs/functions/lang/python/dependencies)
+2. Создайте закрытую функцию `receiver-gmail-pilot`. В редакторе версии выберите **Python 3.14**, источник **ZIP-архив**, точку входа **`receiver.handler`**, память **512 МБ** и тайм-аут **120 секунд** для первого письма. Назначьте сервисный аккаунт с правом чтения нужных секретов Lockbox. Передайте настройки Gmail из таблицы выше. [Создание функции на Python](https://yandex.cloud/ru/docs/functions/quickstart/create-function/python-function-quickstart)
+3. На вкладке **Тестирование** вызовите функцию с входными данными `{}`. В ответе будут статус и счётчики писем и вложений. Имена файлов, размеры и SHA‑256 смотрите в журнале. Повторный запуск с тем же фильтром повторно прочитает письмо, поскольку на этом этапе учёта в базе нет.
+
+В ответе функции возвращаются только счётчики и статус. Размер вложений не занимает лимит JSON-ответа, но учитывается в потреблении памяти при скачивании. Для пилота достаточно ручного вызова.
+
+## Вариант запуска в Serverless Containers
 
 1. Соберите образ из `receiver/yandex` и опубликуйте его в Yandex Container Registry.
 2. Создайте закрытый контейнер с ревизией в режиме `task`, нулём подготовленных экземпляров и лимитом одного письма. Установите тайм-аут 300 секунд. [Параметры ревизии](https://yandex.cloud/en/docs/cli/cli-ref/serverless/cli-ref/container/revision/deploy)
@@ -31,4 +39,4 @@
 {"event":"gmail_pilot_complete","messages_matched":1,"messages_failed":0,"files_read":1,"files_failed":0}
 ```
 
-Полный текст письма, токены и содержимое вложений в журнал не передаются. Ошибки чтения письма или вложения отражаются отдельным событием и ненулевым кодом завершения. В режиме `task` код программы передаётся в заголовке `X-Task-Exit-Code`. [Режимы контейнера](https://yandex.cloud/ru/docs/serverless-containers/concepts/container)
+Полный текст письма, токены и содержимое вложений в журнал не передаются. Ошибки чтения письма или вложения отражаются отдельным событием и неуспешным статусом запуска. Cloud Functions возвращает HTTP 502 с итогом при ошибке. В режиме `task` код программы передаётся в заголовке `X-Task-Exit-Code`. [Режимы контейнера](https://yandex.cloud/ru/docs/serverless-containers/concepts/container)

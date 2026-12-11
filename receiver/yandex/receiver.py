@@ -161,9 +161,15 @@ def run(gmail, *, account, query, limit):
             files_ok += 1
             report("gmail_attachment_read", message_id=message_id, filename=attachment.name,
                    mime_type=attachment.mime_type, size_bytes=len(attachment.data), sha256=attachment.sha256)
-    report("gmail_pilot_complete", messages_matched=len(ids), messages_failed=messages_failed,
-           files_read=files_ok, files_failed=files_failed)
-    return int(bool(files_failed or messages_failed))
+    summary = {
+        "status": "failed" if files_failed or messages_failed else "ok",
+        "messages_matched": len(ids),
+        "messages_failed": messages_failed,
+        "files_read": files_ok,
+        "files_failed": files_failed,
+    }
+    report("gmail_pilot_complete", **summary)
+    return summary
 
 
 def gmail_service():
@@ -181,7 +187,7 @@ def gmail_service():
     return build("gmail", "v1", http=http, cache_discovery=False)
 
 
-def main():
+def execute_pilot():
     try:
         account = os.environ["RECEIVER_GMAIL_ACCOUNT"].strip().casefold()
         gmail_filter = os.environ.get("RECEIVER_GMAIL_QUERY", "").strip()
@@ -192,8 +198,23 @@ def main():
         with gmail_service() as service:
             return run(Gmail(service), account=account, query=query, limit=limit)
     except Exception as error:
-        report("gmail_pilot_failed", **error_summary(error))
-        return 1
+        details = error_summary(error)
+        report("gmail_pilot_failed", **details)
+        return {"status": "failed", **details}
+
+
+def handler(event, context):
+    result = execute_pilot()
+    return {
+        "statusCode": 200 if result["status"] == "ok" else 502,
+        "headers": {"Content-Type": "application/json"},
+        "isBase64Encoded": False,
+        "body": json.dumps(result, ensure_ascii=False),
+    }
+
+
+def main():
+    return int(execute_pilot()["status"] != "ok")
 
 
 if __name__ == "__main__":
