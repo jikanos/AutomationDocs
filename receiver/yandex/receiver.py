@@ -128,10 +128,22 @@ class Gmail:
 
 
 def error_summary(error):
+    from google.auth.exceptions import RefreshError
     from googleapiclient.errors import HttpError
+
     details = {"error_type": type(error).__name__}
     if isinstance(error, HttpError):
         details["http_status"] = error.resp.status
+    elif isinstance(error, RefreshError):
+        known_codes = {
+            "access_denied", "admin_policy_enforced", "deleted_client", "invalid_client",
+            "invalid_grant", "invalid_request", "invalid_scope", "org_internal",
+            "rate_limit_exceeded", "server_error", "temporarily_unavailable", "unauthorized_client",
+        }
+        code = next((arg.get("error") for arg in error.args if isinstance(arg, dict)), None)
+        if code is None and error.args and isinstance(error.args[0], str):
+            code = error.args[0].partition(":")[0].strip()
+        details["oauth_error"] = code if isinstance(code, str) and code in known_codes else "unknown"
     elif isinstance(error, ReceiverError):
         details["detail"] = str(error)
     return details
@@ -178,9 +190,14 @@ def gmail_service():
     from google.oauth2.credentials import Credentials
     from googleapiclient.discovery import build
 
+    fields = ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GMAIL_REFRESH_TOKEN")
+    config = {name: os.environ.get(name, "").strip() for name in fields}
+    missing = [name for name in fields if config[name] in ("", "null")]
+    if missing:
+        raise ReceiverError("missing OAuth settings: " + ", ".join(missing))
     credentials = Credentials(
-        token=None, refresh_token=os.environ["GMAIL_REFRESH_TOKEN"],
-        client_id=os.environ["GOOGLE_CLIENT_ID"], client_secret=os.environ["GOOGLE_CLIENT_SECRET"],
+        token=None, refresh_token=config["GMAIL_REFRESH_TOKEN"],
+        client_id=config["GOOGLE_CLIENT_ID"], client_secret=config["GOOGLE_CLIENT_SECRET"],
         token_uri="https://oauth2.googleapis.com/token", scopes=[GMAIL_SCOPE],
     )
     http = google_auth_httplib2.AuthorizedHttp(credentials, http=httplib2.Http(timeout=25))
