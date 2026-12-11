@@ -10,12 +10,17 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email import policy
+from email.message import EmailMessage
 from email.parser import BytesParser
 from email.utils import formatdate, getaddresses
 from http.client import HTTPSConnection
+from io import BytesIO
 from itertools import islice
 from pathlib import Path
 from urllib.parse import quote, urlencode
+
+IMAGE_MIN_SIDE = 200
+STOP_WORD_HEADERS = ("Subject", "From", "To", "Cc", "Reply-To", "Bcc")
 
 GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 
@@ -102,11 +107,11 @@ class Gmail:
             if not token:
                 return
 
-    def _raw(self, message_id):
+    def raw(self, message_id):
         encoded = self.api.get(userId="me", id=message_id, format="raw").execute()["raw"]
         return BytesParser(policy=policy.default).parsebytes(decode_data(encoded))
 
-    def download_attachment(self, message_id, part):
+    def download_attachment(self, message_id, part, raw=None):
         body = part.get("body", {})
         size = body.get("size")
         if type(size) is not int or size < 0:
@@ -128,7 +133,8 @@ class Gmail:
             data = decode_data(body["data"])
         if data is None:
             data = pick_raw_part(
-                self._raw(message_id), part["filename"], content_id_of(part), size
+                raw if raw is not None else self.raw(message_id),
+                part["filename"], content_id_of(part), size,
             )
         if len(data) != size:
             raise ReceiverError("Gmail attachment size mismatch")
@@ -140,19 +146,82 @@ class Gmail:
     def message(self, message_id):
         return self.api.get(userId="me", id=message_id, format="full").execute()
 
-    def receipt(self, message_id, message):
-        raw = self._raw(message_id)
-        body = raw.get_body(preferencelist=("plain", "html"))
+    def filtered_body(self, message_id, payload):
+        candidates = sorted(text_parts(payload), key=lambda part: part.get("mimeType") != "text/plain")
+        if not candidates:
+            return ""
+        part = candidates[0]
+        body = part.get("body", {})
+        data = body.get("data")
+        if data is None and body.get("attachmentId"):
+            data = self.api.attachments().get(
+                userId="me", messageId=message_id, id=body["attachmentId"]
+            ).execute().get("data")
+        charset = gmail_headers(part).get_content_charset() or "utf-8"
+        try:
+            return decode_data(data or "").decode(charset, errors="replace")
+        except LookupError:
+            return decode_data(data or "").decode("utf-8", errors="replace")
+
+    def receipt(self, message_id, message, headers, body):
         return {
             "origin": "gmail",
             "message_id": message_id,
-            "subject": str(raw.get("Subject", "")),
-            "from": str(raw.get("From", "")),
-            "to": [address for _, address in getaddresses(raw.get_all("To", [])) if address],
-            "cc": [address for _, address in getaddresses(raw.get_all("Cc", [])) if address],
-            "body": body.get_content() if body is not None else "",
+            "subject": str(headers.get("Subject", "")),
+            "from": str(headers.get("From", "")),
+            "to": [address for _, address in getaddresses(headers.get_all("To", [])) if address],
+            "cc": [address for _, address in getaddresses(headers.get_all("Cc", [])) if address],
+            "body": body,
             "received_at": datetime.fromtimestamp(int(message["internalDate"]) / 1000, timezone.utc),
         }
+
+
+def gmail_headers(part):
+    headers = EmailMessage(policy=policy.default)
+    for header in part.get("headers", ()):
+        headers.set_raw(header["name"], header["value"])
+    return headers
+
+
+def text_parts(part):
+    mime_type = part.get("mimeType", "")
+    if part.get("filename") or gmail_headers(part).get_content_disposition() == "attachment":
+        return
+    if mime_type in ("text/plain", "text/html"):
+        yield part
+    elif mime_type.startswith("multipart/"):
+        for child in part.get("parts", ()):
+            yield from text_parts(child)
+
+
+def stop_word_field(message_headers, stop_words):
+    for field in STOP_WORD_HEADERS:
+        headers = message_headers.get_all(field, [])
+        if not headers:
+            continue
+        addresses = (
+            {address.casefold() for _, address in getaddresses(headers)}
+            if field != "Subject" else set()
+        )
+        for word in stop_words:
+            if re.fullmatch(r"[^@\s]+@[^@\s]+", word):
+                if word in addresses:
+                    return field
+                continue
+            pattern = rf"(?<!\w){re.escape(word)}(?!\w)"
+            if any(re.search(pattern, " ".join(str(header).casefold().split())) for header in headers):
+                return field
+    return None
+
+
+def image_dimensions(data):
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(data)) as image:
+            return image.size
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return None
 
 
 STORAGE_HOST = "storage.yandexcloud.net"
@@ -319,17 +388,28 @@ def error_summary(error):
     return details
 
 
-def read_files(gmail, message_id, parts, storage, summary):
+def read_files(gmail, message_id, parts, raw, storage, summary):
     files = []
+    failed = False
     for index, part in enumerate(parts, start=1):
         try:
-            attachment = gmail.download_attachment(message_id, part)
+            attachment = gmail.download_attachment(message_id, part, raw)
         except Exception as error:
+            failed = True
             summary["files_failed"] += 1
             report("gmail_attachment_failed", message_id=message_id, filename=part["filename"],
                    **error_summary(error))
             continue
         summary["files_read"] += 1
+        if attachment.mime_type.casefold().startswith("image/"):
+            size_px = image_dimensions(attachment.data)
+            if size_px is None:
+                report("gmail_image_dimensions_unknown", message_id=message_id, filename=attachment.name)
+            elif min(size_px) < IMAGE_MIN_SIDE:
+                summary["files_filtered"] += 1
+                report("gmail_small_image_skipped", message_id=message_id, filename=attachment.name,
+                       width=size_px[0], height=size_px[1])
+                continue
         source_sha256 = attachment.sha256
         size = len(attachment.data)
         report("gmail_attachment_read", message_id=message_id, filename=attachment.name,
@@ -341,6 +421,7 @@ def read_files(gmail, message_id, parts, storage, summary):
             key = storage_key(message_id, index, attachment.name)
             verified = storage.store_and_verify(key, attachment, source_sha256)
         except Exception as error:
+            failed = True
             summary["storage_failures"] += 1
             report("storage_attachment_failed", message_id=message_id, object_key=key,
                    filename=attachment.name, **error_summary(error))
@@ -355,17 +436,18 @@ def read_files(gmail, message_id, parts, storage, summary):
         if verified["version_id"] and verified["version_id"] != "null":
             file["version_id"] = verified["version_id"]
         files.append(file)
-    return files
+    return files, failed
 
 
-def run(gmail, *, account, query, limit, storage=None, database=None, max_pages=10):
+def run(gmail, *, account, query, limit, storage=None, database=None, max_pages=10, stop_words=()):
     if gmail.account().casefold() != account:
         raise ReceiverError("connected Gmail account does not match the configured account")
     if database is not None and storage is None:
         raise ReceiverError("StoreDoc requires an Object Storage bucket")
     summary = {
         "messages_matched": 0, "messages_skipped": 0, "messages_failed": 0,
-        "files_read": 0, "files_failed": 0, "storage_enabled": storage is not None,
+        "messages_filtered": 0, "files_read": 0, "files_failed": 0, "files_filtered": 0,
+        "storage_enabled": storage is not None,
         "files_verified": 0, "storage_failures": 0, "storedoc_enabled": database is not None,
         "receipts_written": 0, "sources_written": 0, "database_failures": 0,
         "scan_truncated": False,
@@ -386,7 +468,7 @@ def run(gmail, *, account, query, limit, storage=None, database=None, max_pages=
                 summary["messages_skipped"] += 1
                 continue
             remaining -= 1
-            receive_message(gmail, message_id, storage, database, summary)
+            receive_message(gmail, message_id, storage, database, summary, stop_words)
             if remaining == 0:
                 break
         if remaining == 0:
@@ -401,18 +483,34 @@ def run(gmail, *, account, query, limit, storage=None, database=None, max_pages=
     return summary
 
 
-def receive_message(gmail, message_id, storage, database, summary):
+def receive_message(gmail, message_id, storage, database, summary, stop_words):
     try:
         message = gmail.message(message_id)
         parts = [part for part in mime_parts(message["payload"]) if part.get("filename")]
-        receipt = gmail.receipt(message_id, message) if database is not None else None
+        headers = gmail_headers(message["payload"]) if stop_words else None
+        filtered_field = stop_word_field(headers, stop_words) if stop_words else None
+        raw = receipt = None
+        if database is not None:
+            if filtered_field:
+                body = gmail.filtered_body(message_id, message["payload"])
+                receipt = gmail.receipt(message_id, message, headers, body)
+            else:
+                raw = gmail.raw(message_id)
+                part = raw.get_body(preferencelist=("plain", "html"))
+                body = part.get_content() if part is not None else ""
+                receipt = gmail.receipt(message_id, message, raw, body)
     except Exception as error:
         summary["messages_failed"] += 1
         report("gmail_message_failed", message_id=message_id, **error_summary(error))
         return
     report("gmail_message_read", message_id=message_id, attachment_count=len(parts))
-    files = read_files(gmail, message_id, parts, storage, summary)
-    if database is None or len(files) != len(parts):
+    if filtered_field:
+        summary["messages_filtered"] += 1
+        report("gmail_message_filtered", message_id=message_id, field=filtered_field)
+        files, failed = [], False
+    else:
+        files, failed = read_files(gmail, message_id, parts, raw, storage, summary)
+    if database is None or failed:
         return
     try:
         registered = database.register(receipt, files)
@@ -469,6 +567,11 @@ def execute(context=None):
         account = os.environ["RECEIVER_GMAIL_ACCOUNT"].strip().casefold()
         gmail_filter = os.environ.get("RECEIVER_GMAIL_QUERY", "").strip()
         query = f"has:attachment ({gmail_filter})" if gmail_filter else "has:attachment"
+        stop_words = tuple(
+            " ".join(value.casefold().split())
+            for value in re.split(r"[;\n]", os.environ.get("RECEIVER_GMAIL_STOP_WORDS", ""))
+            if value.strip()
+        )
         limit = int(os.environ.get("RECEIVER_LIMIT", "1"))
         if not account or not 1 <= limit <= 500:
             raise ReceiverError("Gmail account and a message limit between 1 and 500 are required")
@@ -493,11 +596,12 @@ def execute(context=None):
                 stage = "receive"
                 with gmail_service() as service:
                     return run(Gmail(service), account=account, query=query, limit=limit,
-                               storage=storage, database=database, max_pages=max_pages)
+                               storage=storage, database=database, max_pages=max_pages,
+                               stop_words=stop_words)
         stage = "receive"
         with gmail_service() as service:
             return run(Gmail(service), account=account, query=query, limit=limit,
-                       storage=storage, max_pages=max_pages)
+                       storage=storage, max_pages=max_pages, stop_words=stop_words)
     except Exception as error:
         details = error_summary(error)
         report("receiver_failed", stage=stage, **details)
