@@ -2,3 +2,4 @@
 !receiver.py
 !requirements.txt
 !Dockerfile
+!RootCA.pem

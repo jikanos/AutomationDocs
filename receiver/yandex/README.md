@@ -1,51 +1,62 @@
-# Receiver — пилот Gmail в Yandex Cloud
+# Receiver Gmail в Yandex Cloud
 
-Один запуск читает выбранные письма Gmail и скачивает байты вложений. Программа сверяет размер с метаданными Gmail и считает SHA‑256. Результат выводится структурированными событиями в журнал запуска. Вложения обрабатываются в памяти.
+`receiver-gmail` принимает письма из одного ящика Gmail. Оригиналы вложений хранятся в Object Storage, учёт поступлений и материалов ведётся в Yandex StoreDoc. Эта схема рассчитана на новую облачную базу. Импорт прежнего архива выполняется отдельным этапом.
 
-Запуск с настроенным бакетом сохраняет оригиналы в Yandex Object Storage и сверяет SHA‑256 скачанной обратно копии. Учёт поступлений в базе относится к следующему этапу.
+## Порядок приёма
 
-## Настройки
+1. Получить очередную страницу идентификаторов писем и разом проверить их в `receipts`. Письма с уже зарегистрированным `message_id` пропускаются до чтения письма и скачивания вложений.
+2. Скачать каждое именованное вложение и сохранить его по ключу `gmail/{message_id}/{номер}-{имя_файла}`. Если объект уже существует, использовать его для проверки. Скачать сохранённую копию и сверить размер и SHA‑256 с исходными байтами Gmail.
+3. После успешной проверки всех вложений одной транзакцией записать поступление и по одному материалу на вложение. Внутри транзакции повторно проверить `message_id`, выделить идентификаторы и записать `receipts` и `sources`. Транзакция охватывает записи и счётчики в StoreDoc. При сбое уже загруженные объекты остаются в бакете. При повторном запуске функция сверяет их заново по тем же ключам.
 
-| Переменная | Значение |
+## Коллекции StoreDoc
+
+| Коллекция | Поля |
 | --- | --- |
+| `receipts` | Числовой `_id`, `origin` со значением `gmail`, `message_id`, `subject`, `from`, массивы `to` и `cc`, `body`, BSON-даты `received_at` и `processed_at`. |
+| `sources` | Числовой `_id`, ссылка `receipt_id`, объект `file` с полями `filename`, `mime_type`, `size_bytes`, `sha256`, `bucket`, `object_key` и, при наличии, `version_id`. |
+| `counters` | Два документа с `_id` равным `receipts` и `sources`. Поле `sequence` выдаёт отдельную последовательность числовых ID для каждой коллекции. |
+
+Частичный уникальный индекс `receipts(origin, message_id)` применяется к записям со строковым идентификатором письма. У `sources` есть индексы по `receipt_id` и `file.sha256`. Приложение создаёт индексы и начальные счётчики при подключении к новой базе. Наличие записи в `receipts` означает, что приём закончен. Письмо без именованных вложений регистрируется без связанных материалов.
+
+## Настройка Cloud Functions
+
+Создайте приватный нешардированный кластер `automationdocs` с набором реплик, пустой базой `automationdocs` и отдельным пользователем `receiver_gmail` с ролью `readWrite` на эту базу. Укажите общую VPC для кластера и функции. В группе безопасности, назначенной кластеру, проверьте доступ функции по TCP 27018 из диапазона `198.19.0.0/16`. Если существующее правило уже разрешает этот трафик, дополнительное правило для подключения не требуется. Сети функции нужны подсети во всех зонах доступности и исходящий HTTPS к Gmail и Object Storage. [Создание кластера](https://yandex.cloud/ru/docs/storedoc/operations/cluster-create) · [Сеть Cloud Functions](https://yandex.cloud/ru/docs/functions/concepts/networking) · [Подключение к StoreDoc](https://yandex.cloud/ru/docs/storedoc/operations/connect/)
+
+| Настройка | Значение |
+| --- | --- |
+| `RECEIVER_STOREDOC_HOSTS` | FQDN хостов с портом через запятую, например `host1.mdb.yandexcloud.net:27018,host2.mdb.yandexcloud.net:27018`. |
+| `RECEIVER_STOREDOC_DATABASE` | `automationdocs`. |
+| `RECEIVER_STOREDOC_USER` | `receiver_gmail`. |
+| `RECEIVER_STOREDOC_PASSWORD` | Привязка ключа с паролем из текущей версии секрета пользователя `receiver_gmail` в Lockbox. Сервисному аккаунту функции нужна роль `lockbox.payloadViewer` на этот секрет. |
+| `RECEIVER_STORAGE_BUCKET` | Имя закрытого бакета для оригиналов. На бакете сервисному аккаунту функции нужна роль `storage.uploader`. |
 | `GOOGLE_CLIENT_ID` | ID OAuth-клиента Google с включённым Gmail API. |
-| `GOOGLE_CLIENT_SECRET` | Секрет OAuth-клиента. |
-| `GMAIL_REFRESH_TOKEN` | Refresh token рабочего аккаунта для области `https://www.googleapis.com/auth/gmail.readonly`. |
-| `RECEIVER_GMAIL_ACCOUNT` | Ожидаемый адрес Gmail. Перед чтением сверяется с подключённым аккаунтом. |
-| `RECEIVER_GMAIL_QUERY` | Дополнительный фильтр Gmail. Для пилота удобно указать фильтр на одно известное письмо. `has:attachment` добавляется автоматически. |
-| `RECEIVER_STORAGE_BUCKET` | Имя бакета. Если пусто, действует проверка только Gmail (в ответе `storage_enabled: false`). |
-| `RECEIVER_LIMIT` | Число писем в одном ручном вызове. По умолчанию 1. |
+| `GOOGLE_CLIENT_SECRET`, `GMAIL_REFRESH_TOKEN` | Привязки существующего секрета Gmail в Lockbox. |
+| `RECEIVER_GMAIL_ACCOUNT` | Адрес настроенного ящика. Функция сверяет адрес с Gmail перед приёмом. |
+| `RECEIVER_GMAIL_QUERY` | Дополнительный фильтр Gmail. `has:attachment` добавляется автоматически. |
+| `RECEIVER_LIMIT`, `RECEIVER_MAX_PAGES` | Лимит новых писем за запуск, по умолчанию 1. Лимит страниц поиска, по умолчанию 10. Увеличьте лимит страниц или сузьте запрос, если в ответе `scan_truncated: true`. |
 
-Передайте секрет OAuth и refresh token через [Yandex Lockbox](https://yandex.cloud/ru/docs/lockbox/operations/serverless/functions).
+Подключение к StoreDoc использует TLS с проверкой имени хоста и доверенным корневым сертификатом `RootCA.pem` из официальной документации Yandex Cloud. ZIP содержит `receiver.py`, `requirements.txt` и `RootCA.pem` в корне. Для функции задайте Python 3.14, точку входа `receiver.handler`, 512 МБ и тайм-аут 120 секунд. При отсутствии всех настроек StoreDoc доступны прежние режимы проверки Gmail и Object Storage. [Сертификат и параметры подключения](https://yandex.cloud/ru/docs/storedoc/quickstart) · [Привязка Lockbox](https://yandex.cloud/ru/docs/lockbox/operations/serverless/functions)
 
-## Ручной прогон в Cloud Functions
+### Сборка ZIP
 
-1. Упакуйте `receiver.py` и `requirements.txt` в ZIP-архив. Оба файла должны лежать в корне архива. Cloud Functions установит зависимости из `requirements.txt` при сборке. [Зависимости Python](https://yandex.cloud/ru/docs/functions/lang/python/dependencies)
-2. Создайте закрытую функцию `receiver-gmail-pilot`. В редакторе версии выберите **Python 3.14**, источник **ZIP-архив**, точку входа **`receiver.handler`**, память **512 МБ** и тайм-аут **120 секунд** для первого письма. Назначьте сервисный аккаунт с правом чтения нужных секретов Lockbox. Передайте настройки Gmail из таблицы выше. [Создание функции на Python](https://yandex.cloud/ru/docs/functions/quickstart/create-function/python-function-quickstart)
-3. На вкладке **Тестирование** вызовите функцию с входными данными `{}`. В ответе будут статус и счётчики писем и вложений. Имена файлов, размеры и SHA‑256 смотрите в журнале. Повторный запуск с тем же фильтром повторно прочитает письмо, поскольку на этом этапе учёта в базе нет.
+Из каталога `receiver/yandex` выполните:
 
-В ответе функции возвращаются только счётчики и статус. Размер вложений не занимает лимит JSON-ответа, но учитывается в потреблении памяти при скачивании. Для пилота достаточно ручного вызова.
-
-## Сохранение в Object Storage
-
-1. Создайте закрытый бакет. В **правах доступа к самому бакету** назначьте сервисному аккаунту функции роль `storage.uploader`. Она позволяет загрузить файл и прочитать его для проверки. [Роли Object Storage](https://yandex.cloud/ru/docs/storage/security/)
-2. В редакторе `receiver-gmail` укажите `RECEIVER_STORAGE_BUCKET` со значением имени бакета и сохраните новую версию. Функция использует IAM-токен выбранного сервисного аккаунта из контекста вызова. [Контекст Python](https://yandex.cloud/ru/docs/functions/lang/python/context) · [Аутентификация S3](https://yandex.cloud/ru/docs/storage/api-ref/authentication)
-3. Вызовите новую версию с `{}`. Проверьте `storage_enabled: true`, `files_verified: 1` и `storage_failures: 0` в ответе для теста с одним вложением. В журнале `storage_attachment_verified` содержит ключ объекта, `sha256_source` и `sha256_saved`. Повторный запуск с тем же письмом должен вернуть `reused: true` в журнале.
-
-Ключ имеет формат `gmail/{message_id}/{номер}-{имя_файла}`. Номер вложения начинается с `0001`. Ключ привязан к одному настроенному почтовому ящику. Загрузка использует `If-None-Match: *`, поэтому существующий объект не перезаписывается. После загрузки или ответа HTTP 412 функция считывает байты объекта, сравнивает размер и SHA‑256 с исходным вложением. При расхождении вызов возвращает ошибку, а объект остаётся в бакете для разбора. [Условная загрузка объекта](https://yandex.cloud/ru/docs/storage/s3/api-ref/object/upload)
-
-## Вариант запуска в Serverless Containers
-
-1. Соберите образ из `receiver/yandex` и опубликуйте его в Yandex Container Registry.
-2. Создайте закрытый контейнер с ревизией в режиме `task`, нулём подготовленных экземпляров и лимитом одного письма. Установите тайм-аут 300 секунд. [Параметры ревизии](https://yandex.cloud/en/docs/cli/cli-ref/serverless/cli-ref/container/revision/deploy)
-3. Вызовите контейнер вручную. Сверьте ID письма и контрольную сумму вложения с ожидаемыми значениями. Таймер пока не требуется. Повторный запуск с тем же фильтром повторно прочитает письмо, поскольку на этом этапе учёта в базе нет.
-
-Ожидаемые события в журнале:
-
-```json
-{"event":"gmail_message_read","message_id":"example-id","attachment_count":1}
-{"event":"gmail_attachment_read","message_id":"example-id","filename":"example.pdf","mime_type":"application/pdf","size_bytes":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}
-{"event":"gmail_pilot_complete","messages_matched":1,"messages_failed":0,"files_read":1,"files_failed":0,"storage_enabled":false,"files_verified":0,"storage_failures":0}
+```sh
+python -m zipfile -c receiver-cloud-function.zip receiver.py requirements.txt RootCA.pem
 ```
 
-Полный текст письма, токены и содержимое вложений в журнал не передаются. Ошибки чтения письма или вложения отражаются отдельным событием и неуспешным статусом запуска. Cloud Functions возвращает HTTP 502 с итогом при ошибке. В режиме `task` код программы передаётся в заголовке `X-Task-Exit-Code`. [Режимы контейнера](https://yandex.cloud/ru/docs/serverless-containers/concepts/container)
+В редакторе Cloud Functions выберите источник кода **ZIP-архив**, загрузите архив и сохраните новую версию. Для переменных `GOOGLE_CLIENT_SECRET`, `GMAIL_REFRESH_TOKEN` и `RECEIVER_STOREDOC_PASSWORD` используйте раздел **Секреты Yandex Lockbox**.
+
+## Проверка запуска
+
+1. Выберите фильтр на одно известное письмо с одним вложением в новой базе. Вызовите функцию с `{}`. Ожидаемые счётчики — `storedoc_enabled: true`, `files_verified: 1`, `receipts_written: 1`, `sources_written: 1`.
+2. Вызовите функцию ещё раз с тем же фильтром. Ожидаемые счётчики — `messages_skipped: 1`, `files_read: 0`, `receipts_written: 0`, `sources_written: 0`.
+3. Убедитесь, что `sources.receipt_id` совпадает с `receipts._id`, а `sources.file.sha256` соответствует хэшу сохранённого объекта из события `storage_attachment_verified`.
+
+В облаке проверен StoreDoc 8.0 с одним хостом. Первый вызов подтвердил запись поступления и материала, а повторный вызов пропустил зарегистрированное письмо и обработал следующее. `RECEIVER_LIMIT` ограничивает число новых писем за вызов.
+
+## Просмотр записей
+
+При включённой опции **Доступ из WebSQL** откройте кластер в консоли и выберите **WebSQL → подключение → automationdocs**. Для регулярного просмотра используйте пользователя с ролью `read` на этой базе. В `sources` поле `receipt_id` связывает вложение с `receipts._id`, а `file.object_key` содержит ключ оригинала в бакете. [Просмотр через WebSQL](https://yandex.cloud/ru/docs/storedoc/operations/websql)
+
+Журнал содержит идентификаторы писем, метаданные файлов и сведения об ошибках. Тело письма сохраняется в StoreDoc. Запуск каждые 15 минут требует отдельного таймерного триггера в Cloud Functions.

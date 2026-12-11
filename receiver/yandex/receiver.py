@@ -1,4 +1,4 @@
-"""Read Gmail attachments and report their integrity for the cloud pilot."""
+"""Receive Gmail originals into Object Storage and register them in StoreDoc."""
 import base64
 import hashlib
 import json
@@ -8,10 +8,13 @@ import re
 import sys
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from email import policy
 from email.parser import BytesParser
-from email.utils import formatdate
+from email.utils import formatdate, getaddresses
 from http.client import HTTPSConnection
+from itertools import islice
+from pathlib import Path
 from urllib.parse import quote, urlencode
 
 GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
@@ -88,9 +91,16 @@ class Gmail:
     def account(self):
         return self.users.getProfile(userId="me").execute()["emailAddress"]
 
-    def message_ids(self, query, limit):
-        page = self.api.list(userId="me", q=query, maxResults=limit).execute()
-        return [row["id"] for row in page.get("messages", [])][:limit]
+    def message_pages(self, query, page_size):
+        token = None
+        while True:
+            page = self.api.list(
+                userId="me", q=query, maxResults=page_size, pageToken=token
+            ).execute()
+            token = page.get("nextPageToken")
+            yield [row["id"] for row in page.get("messages", [])], bool(token)
+            if not token:
+                return
 
     def _raw(self, message_id):
         encoded = self.api.get(userId="me", id=message_id, format="raw").execute()["raw"]
@@ -127,9 +137,22 @@ class Gmail:
             mime = mimetypes.guess_type(part["filename"])[0] or mime
         return Attachment(part["filename"], mime, data)
 
-    def attachment_parts(self, message_id):
-        message = self.api.get(userId="me", id=message_id, format="full").execute()
-        return (part for part in mime_parts(message["payload"]) if part.get("filename"))
+    def message(self, message_id):
+        return self.api.get(userId="me", id=message_id, format="full").execute()
+
+    def receipt(self, message_id, message):
+        raw = self._raw(message_id)
+        body = raw.get_body(preferencelist=("plain", "html"))
+        return {
+            "origin": "gmail",
+            "message_id": message_id,
+            "subject": str(raw.get("Subject", "")),
+            "from": str(raw.get("From", "")),
+            "to": [address for _, address in getaddresses(raw.get_all("To", [])) if address],
+            "cc": [address for _, address in getaddresses(raw.get_all("Cc", [])) if address],
+            "body": body.get_content() if body is not None else "",
+            "received_at": datetime.fromtimestamp(int(message["internalDate"]) / 1000, timezone.utc),
+        }
 
 
 STORAGE_HOST = "storage.yandexcloud.net"
@@ -197,6 +220,81 @@ class ObjectStorage:
         return {"sha256_saved": saved_sha256, "reused": reused, "version_id": version_id}
 
 
+class StoreDoc:
+    def __init__(self, client, database):
+        from pymongo.write_concern import WriteConcern
+
+        self.client = client
+        db = client.get_database(database, write_concern=WriteConcern("majority"))
+        self.receipts = db["receipts"]
+        self.sources = db["sources"]
+        self.counters = db["counters"]
+
+    def prepare(self):
+        if not self.client.admin.command("hello").get("setName"):
+            raise ReceiverError("StoreDoc must be an unsharded replica set")
+        self.receipts.create_index(
+            [("origin", 1), ("message_id", 1)], name="origin_message_id", unique=True,
+            partialFilterExpression={"message_id": {"$type": "string"}},
+        )
+        self.sources.create_index("receipt_id")
+        self.sources.create_index("file.sha256")
+        for collection in ("receipts", "sources"):
+            self.counters.update_one(
+                {"_id": collection}, {"$setOnInsert": {"sequence": 0}}, upsert=True
+            )
+
+    def processed(self, message_ids):
+        cursor = self.receipts.find(
+            {"origin": "gmail", "message_id": {"$in": message_ids}},
+            {"_id": 0, "message_id": 1},
+        )
+        return {row["message_id"] for row in cursor}
+
+    def register(self, receipt, files):
+        from pymongo import ReturnDocument, timeout
+        from pymongo.errors import DuplicateKeyError
+        from pymongo.read_concern import ReadConcern
+        from pymongo.write_concern import WriteConcern
+
+        match = {"origin": receipt["origin"], "message_id": receipt["message_id"]}
+
+        def write(session):
+            if self.receipts.find_one(match, {"_id": 1}, session=session):
+                return False
+            receipt_id = self.counters.find_one_and_update(
+                {"_id": "receipts"}, {"$inc": {"sequence": 1}},
+                return_document=ReturnDocument.AFTER, session=session,
+            )["sequence"]
+            self.receipts.insert_one(
+                dict(receipt, _id=receipt_id, processed_at=datetime.now(timezone.utc)),
+                session=session,
+            )
+            if files:
+                last_source_id = self.counters.find_one_and_update(
+                    {"_id": "sources"}, {"$inc": {"sequence": len(files)}},
+                    return_document=ReturnDocument.AFTER, session=session,
+                )["sequence"]
+                self.sources.insert_many(
+                    [
+                        {"_id": source_id, "receipt_id": receipt_id, "file": file}
+                        for source_id, file in enumerate(files, last_source_id - len(files) + 1)
+                    ],
+                    session=session,
+                )
+            return True
+
+        try:
+            with timeout(15), self.client.start_session() as session:
+                return session.with_transaction(
+                    write, read_concern=ReadConcern("snapshot"), write_concern=WriteConcern("majority")
+                )
+        except DuplicateKeyError:
+            if self.receipts.find_one(match, {"_id": 1}):
+                return False
+            raise
+
+
 def error_summary(error):
     from google.auth.exceptions import RefreshError
     from googleapiclient.errors import HttpError
@@ -216,59 +314,118 @@ def error_summary(error):
         details["oauth_error"] = code if isinstance(code, str) and code in known_codes else "unknown"
     elif isinstance(error, ReceiverError):
         details["detail"] = str(error)
+    elif type(getattr(error, "code", None)) is int:
+        details["error_code"] = error.code
     return details
 
 
-def run(gmail, *, account, query, limit, storage=None):
+def read_files(gmail, message_id, parts, storage, summary):
+    files = []
+    for index, part in enumerate(parts, start=1):
+        try:
+            attachment = gmail.download_attachment(message_id, part)
+        except Exception as error:
+            summary["files_failed"] += 1
+            report("gmail_attachment_failed", message_id=message_id, filename=part["filename"],
+                   **error_summary(error))
+            continue
+        summary["files_read"] += 1
+        source_sha256 = attachment.sha256
+        size = len(attachment.data)
+        report("gmail_attachment_read", message_id=message_id, filename=attachment.name,
+               mime_type=attachment.mime_type, size_bytes=size, sha256=source_sha256)
+        if storage is None:
+            continue
+        key = None
+        try:
+            key = storage_key(message_id, index, attachment.name)
+            verified = storage.store_and_verify(key, attachment, source_sha256)
+        except Exception as error:
+            summary["storage_failures"] += 1
+            report("storage_attachment_failed", message_id=message_id, object_key=key,
+                   filename=attachment.name, **error_summary(error))
+            continue
+        summary["files_verified"] += 1
+        report("storage_attachment_verified", message_id=message_id, bucket=storage.bucket,
+               object_key=key, size_bytes=size, sha256_source=source_sha256, **verified)
+        file = {
+            "filename": attachment.name, "mime_type": attachment.mime_type, "size_bytes": size,
+            "sha256": source_sha256, "bucket": storage.bucket, "object_key": key,
+        }
+        if verified["version_id"] and verified["version_id"] != "null":
+            file["version_id"] = verified["version_id"]
+        files.append(file)
+    return files
+
+
+def run(gmail, *, account, query, limit, storage=None, database=None, max_pages=10):
     if gmail.account().casefold() != account:
         raise ReceiverError("connected Gmail account does not match the configured account")
-    ids = gmail.message_ids(query, limit)
-    files_ok = files_failed = messages_failed = files_verified = storage_failures = 0
-    for message_id in ids:
-        try:
-            parts = list(gmail.attachment_parts(message_id))
-        except Exception as error:
-            messages_failed += 1
-            report("gmail_message_failed", message_id=message_id, **error_summary(error))
-            continue
-        report("gmail_message_read", message_id=message_id, attachment_count=len(parts))
-        for index, part in enumerate(parts, start=1):
-            try:
-                attachment = gmail.download_attachment(message_id, part)
-            except Exception as error:
-                files_failed += 1
-                report("gmail_attachment_failed", message_id=message_id, filename=part["filename"],
-                       **error_summary(error))
-                continue
-            files_ok += 1
-            source_sha256 = attachment.sha256
-            report("gmail_attachment_read", message_id=message_id, filename=attachment.name,
-                   mime_type=attachment.mime_type, size_bytes=len(attachment.data), sha256=source_sha256)
-            if storage is not None:
-                key = None
-                try:
-                    key = storage_key(message_id, index, attachment.name)
-                    verified = storage.store_and_verify(key, attachment, source_sha256)
-                except Exception as error:
-                    storage_failures += 1
-                    report("storage_attachment_failed", message_id=message_id, object_key=key,
-                           filename=attachment.name, **error_summary(error))
-                    continue
-                files_verified += 1
-                report("storage_attachment_verified", message_id=message_id, bucket=storage.bucket,
-                       object_key=key, size_bytes=len(attachment.data), sha256_source=source_sha256, **verified)
+    if database is not None and storage is None:
+        raise ReceiverError("StoreDoc requires an Object Storage bucket")
     summary = {
-        "status": "failed" if files_failed or messages_failed or storage_failures else "ok",
-        "messages_matched": len(ids),
-        "messages_failed": messages_failed,
-        "files_read": files_ok,
-        "files_failed": files_failed,
-        "storage_enabled": storage is not None,
-        "files_verified": files_verified,
-        "storage_failures": storage_failures,
+        "messages_matched": 0, "messages_skipped": 0, "messages_failed": 0,
+        "files_read": 0, "files_failed": 0, "storage_enabled": storage is not None,
+        "files_verified": 0, "storage_failures": 0, "storedoc_enabled": database is not None,
+        "receipts_written": 0, "sources_written": 0, "database_failures": 0,
+        "scan_truncated": False,
     }
-    report("gmail_pilot_complete", **summary)
+    remaining = limit
+    pages = gmail.message_pages(query, 100 if database is not None else min(limit, 100))
+    for ids, has_more in islice(pages, max_pages):
+        summary["scan_truncated"] = has_more
+        try:
+            processed = database.processed(ids) if database is not None and ids else set()
+        except Exception as error:
+            summary["database_failures"] += 1
+            report("storedoc_lookup_failed", **error_summary(error))
+            break
+        for message_id in ids:
+            summary["messages_matched"] += 1
+            if message_id in processed:
+                summary["messages_skipped"] += 1
+                continue
+            remaining -= 1
+            receive_message(gmail, message_id, storage, database, summary)
+            if remaining == 0:
+                break
+        if remaining == 0:
+            break
+    summary["scan_truncated"] = (
+        remaining > 0 and not summary["database_failures"] and summary["scan_truncated"]
+    )
+    summary["status"] = "failed" if any(summary[name] for name in (
+        "messages_failed", "files_failed", "storage_failures", "database_failures"
+    )) else "ok"
+    report("receiver_complete", **summary)
     return summary
+
+
+def receive_message(gmail, message_id, storage, database, summary):
+    try:
+        message = gmail.message(message_id)
+        parts = [part for part in mime_parts(message["payload"]) if part.get("filename")]
+        receipt = gmail.receipt(message_id, message) if database is not None else None
+    except Exception as error:
+        summary["messages_failed"] += 1
+        report("gmail_message_failed", message_id=message_id, **error_summary(error))
+        return
+    report("gmail_message_read", message_id=message_id, attachment_count=len(parts))
+    files = read_files(gmail, message_id, parts, storage, summary)
+    if database is None or len(files) != len(parts):
+        return
+    try:
+        registered = database.register(receipt, files)
+    except Exception as error:
+        summary["database_failures"] += 1
+        report("storedoc_register_failed", message_id=message_id, **error_summary(error))
+        return
+    if registered:
+        summary["receipts_written"] += 1
+        summary["sources_written"] += len(files)
+        report("storedoc_receipt_registered", message_id=message_id, sources=len(files))
+    else:
+        summary["messages_skipped"] += 1
 
 
 def gmail_service():
@@ -291,7 +448,23 @@ def gmail_service():
     return build("gmail", "v1", http=http, cache_discovery=False)
 
 
-def execute_pilot(context=None):
+def storedoc_client():
+    from pymongo import MongoClient
+
+    hosts = [host.strip() for host in os.environ["RECEIVER_STOREDOC_HOSTS"].split(",")]
+    if not all(re.fullmatch(r"[a-z0-9.-]+:27018", host) for host in hosts):
+        raise ReceiverError("use StoreDoc host FQDNs with port 27018")
+    return MongoClient(
+        hosts, username=os.environ["RECEIVER_STOREDOC_USER"],
+        password=os.environ["RECEIVER_STOREDOC_PASSWORD"],
+        authSource=os.environ["RECEIVER_STOREDOC_DATABASE"],
+        tls=True, tlsCAFile=str(Path(__file__).with_name("RootCA.pem")),
+        serverSelectionTimeoutMS=5000, timeoutMS=10000, maxPoolSize=4,
+    )
+
+
+def execute(context=None):
+    stage = "configuration"
     try:
         account = os.environ["RECEIVER_GMAIL_ACCOUNT"].strip().casefold()
         gmail_filter = os.environ.get("RECEIVER_GMAIL_QUERY", "").strip()
@@ -302,16 +475,37 @@ def execute_pilot(context=None):
         bucket = os.environ.get("RECEIVER_STORAGE_BUCKET", "").strip()
         token = (getattr(context, "token", None) or {}).get("access_token") if bucket else None
         storage = ObjectStorage(bucket, token) if bucket else None
+        max_pages = int(os.environ.get("RECEIVER_MAX_PAGES", "10"))
+        if not 1 <= max_pages <= 50:
+            raise ReceiverError("Gmail scan page limit must be between 1 and 50")
+        fields = ("HOSTS", "DATABASE", "USER", "PASSWORD")
+        configured = [
+            os.environ.get(f"RECEIVER_STOREDOC_{field}", "").strip() not in ("", "null")
+            for field in fields
+        ]
+        if any(configured) and (not all(configured) or storage is None):
+            raise ReceiverError("StoreDoc requires hosts, database, user, password and Object Storage")
+        if all(configured):
+            stage = "storedoc"
+            with storedoc_client() as client:
+                database = StoreDoc(client, os.environ["RECEIVER_STOREDOC_DATABASE"])
+                database.prepare()
+                stage = "receive"
+                with gmail_service() as service:
+                    return run(Gmail(service), account=account, query=query, limit=limit,
+                               storage=storage, database=database, max_pages=max_pages)
+        stage = "receive"
         with gmail_service() as service:
-            return run(Gmail(service), account=account, query=query, limit=limit, storage=storage)
+            return run(Gmail(service), account=account, query=query, limit=limit,
+                       storage=storage, max_pages=max_pages)
     except Exception as error:
         details = error_summary(error)
-        report("gmail_pilot_failed", **details)
-        return {"status": "failed", **details}
+        report("receiver_failed", stage=stage, **details)
+        return {"status": "failed", "stage": stage, **details}
 
 
 def handler(event, context):
-    result = execute_pilot(context)
+    result = execute(context)
     return {
         "statusCode": 200 if result["status"] == "ok" else 502,
         "headers": {"Content-Type": "application/json"},
@@ -321,7 +515,7 @@ def handler(event, context):
 
 
 def main():
-    return int(execute_pilot()["status"] != "ok")
+    return int(execute()["status"] != "ok")
 
 
 if __name__ == "__main__":
