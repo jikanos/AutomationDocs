@@ -4,7 +4,7 @@ from email.message import EmailMessage
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "yandex"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from receiver_core import pipeline
 from receiver_core.gmail import Attachment
 

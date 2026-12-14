@@ -29,4 +29,4 @@
 
 Не используйте пропущенные ID повторно. При переносе архива проверьте, что каждый счётчик не меньше максимального выданного ID соответствующей коллекции. Старые незавершённые материалы могут не иметь поля `file` или связанного поступления.
 
-[Реализация StoreDoc](yandex/receiver_core/storedoc.py) · [Запись объектов](yandex/receiver_core/object_storage.py)
+[Реализация StoreDoc](receiver_core/storedoc.py) · [Запись объектов](receiver_core/object_storage.py)
