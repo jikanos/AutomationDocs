@@ -1,0 +1,4 @@
+boto3>=1.35,<2
+pymongo>=4.15,<5
+pypdfium2>=4.30,<6
+Pillow>=11,<14

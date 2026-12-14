@@ -1,5 +1,7 @@
 # OCR Worker — схема MongoDB
 
+> Здесь описана прежняя схема Atlas с `ocr_data`. В Yandex StoreDoc используется [коллекция `ocr_results`](STOREDOC.md#как-устроена-запись-в-ocr_results).
+
 Worker использует `sources` Приёмщика и добавляет собственную коллекцию `ocr_data`. База задаётся параметром запуска. Формат исходных данных описан в [схеме Приёмщика](../receiver/DATABASE.md).
 
 ## Выборка из `sources`

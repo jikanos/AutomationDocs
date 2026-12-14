@@ -71,8 +71,8 @@ class VisionOCR:
             raise YandexUnavailable(f'Vision OCR — {stage} (тайм-аут {timeout:g} с): '
                                     f'{type(cause).__name__}: {detail}') from None
 
-    def submit(self, body, page_count, before_submit, on_operation):
-        synchronous = page_count == 1
+    def submit(self, body, page_count, before_submit, on_operation, *, force_async=False):
+        synchronous = page_count == 1 and not force_async
         method = 'recognizeText' if synchronous else 'recognizeTextAsync'
         with self.submit_lock:
             if synchronous and self.next_sync_start is not None:
@@ -90,7 +90,7 @@ class VisionOCR:
             return response
 
     def recognize(self, content, mime_type, page_count, languages, model='page', *,
-                  operation_id=None, on_operation=None, before_submit=None):
+                  operation_id=None, on_operation=None, before_submit=None, force_async=False):
         if len(content) > MAX_FILE_SIZE or page_count > MAX_PAGES:
             raise YandexRejected('Файл превышает лимит Vision OCR: 10 МБ или 200 страниц')
 
@@ -104,15 +104,16 @@ class VisionOCR:
             if operation_id is not None:
                 rows = self.get_pages({'id': operation_id})
             else:
-                response = self.submit(body, page_count, before_submit, on_operation)
-                rows = [response] if page_count == 1 else self.get_pages(response)
+                response = self.submit(body, page_count, before_submit, on_operation,
+                                       force_async=force_async)
+                rows = [response] if page_count == 1 and not force_async else self.get_pages(response)
 
             pages = {}
             for row in rows:
                 if row.get('error'):
                     raise YandexRejected('Vision OCR не смог распознать файл')
                 result = row['result']
-                index = int(result['page']) if page_count > 1 else 0
+                index = int(result.get('page', 0)) if page_count == 1 else int(result['page'])
                 annotation = result.get('textAnnotation', result.get('text_annotation'))
                 if index in pages or not isinstance(annotation, dict):
                     raise ValueError('Invalid page annotation')
