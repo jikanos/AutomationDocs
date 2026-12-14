@@ -3,13 +3,10 @@
 import base64
 import json
 import time
-from contextlib import nullcontext
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
-
-from yandex_credentials import configured_credentials
 
 
 MAX_FILE_SIZE = 10_000_000
@@ -29,25 +26,13 @@ class YandexRejected(ValueError):
 
 
 class VisionOCR:
-    def __init__(self, api_key, folder_id, *, submit_lock=None, next_sync_start=None):
+    def __init__(self, api_key, folder_id):
         self.headers = {
             'Authorization': f'Api-Key {api_key}',
             'x-folder-id': folder_id,
             'x-data-logging-enabled': 'false',
             'Content-Type': 'application/json',
         }
-        self.submit_lock = nullcontext() if submit_lock is None else submit_lock
-        self.next_sync_start = next_sync_start
-
-    @classmethod
-    def from_configuration(cls, *, submit_lock=None, next_sync_start=None):
-        try:
-            credentials = configured_credentials()
-        except OSError as error:
-            raise ValueError('Не удалось открыть хранилище учётных данных Windows для Vision OCR') from error
-        if not credentials:
-            raise ValueError('Для --yandex-fallback настройте учётные данные Vision OCR')
-        return cls(*credentials, submit_lock=submit_lock, next_sync_start=next_sync_start)
 
     def request(self, url, *, stage, body=None, timeout=30):
         request = Request(url, data=body, headers=self.headers)
@@ -71,26 +56,12 @@ class VisionOCR:
             raise YandexUnavailable(f'Vision OCR — {stage} (тайм-аут {timeout:g} с): '
                                     f'{type(cause).__name__}: {detail}') from None
 
-    def submit(self, body, page_count, before_submit, on_operation, *, force_async=False):
-        synchronous = page_count == 1 and not force_async
+    def submit(self, body, *, synchronous):
         method = 'recognizeText' if synchronous else 'recognizeTextAsync'
-        with self.submit_lock:
-            if synchronous and self.next_sync_start is not None:
-                delay = self.next_sync_start.value - time.monotonic()
-                if delay > 0:
-                    time.sleep(delay)
-            if before_submit is not None:
-                before_submit()
-            if synchronous and self.next_sync_start is not None:
-                self.next_sync_start.value = time.monotonic() + 1
-            response = json.loads(self.request(OCR_URL + method, stage=f'отправка {method}',
-                                               body=body, timeout=SUBMIT_TIMEOUT))
-            if not synchronous and on_operation is not None and isinstance(response.get('id'), str):
-                on_operation(response['id'])
-            return response
+        return json.loads(self.request(OCR_URL + method, stage=f'отправка {method}',
+                                       body=body, timeout=SUBMIT_TIMEOUT))
 
-    def recognize(self, content, mime_type, page_count, languages, model='page', *,
-                  operation_id=None, on_operation=None, before_submit=None, force_async=False):
+    def recognize(self, content, mime_type, page_count, languages, model='page', *, force_async=False):
         if len(content) > MAX_FILE_SIZE or page_count > MAX_PAGES:
             raise YandexRejected('Файл превышает лимит Vision OCR: 10 МБ или 200 страниц')
 
@@ -101,12 +72,9 @@ class VisionOCR:
             'content': base64.b64encode(content).decode('ascii'),
         }).encode('utf-8')
         try:
-            if operation_id is not None:
-                rows = self.get_pages({'id': operation_id})
-            else:
-                response = self.submit(body, page_count, before_submit, on_operation,
-                                       force_async=force_async)
-                rows = [response] if page_count == 1 and not force_async else self.get_pages(response)
+            synchronous = page_count == 1 and not force_async
+            response = self.submit(body, synchronous=synchronous)
+            rows = [response] if synchronous else self.get_pages(response)
 
             pages = {}
             for row in rows:

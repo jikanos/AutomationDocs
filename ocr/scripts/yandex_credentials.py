@@ -8,7 +8,6 @@ from ctypes import wintypes
 
 TARGET = 'AutomationDocs/Yandex Vision OCR'
 GENERIC = 1
-LOCAL_MACHINE = 2
 ERROR_NOT_FOUND = 1168
 
 
@@ -45,27 +44,6 @@ def read_saved_credentials():
         return ctypes.string_at(value.blob, value.blob_size).decode('utf-8'), value.username
     finally:
         free(credential)
-
-
-def save_credentials(api_key, folder_id):
-    if sys.platform != 'win32':
-        raise OSError('Хранилище учётных данных Windows доступно только в Windows')
-    key_bytes = api_key.strip().encode('utf-8')
-    folder_id = folder_id.strip()
-    if not key_bytes or not folder_id or len(key_bytes) > 2560:
-        raise ValueError('Укажите действительные ID каталога и секретный API-ключ')
-    library = ctypes.WinDLL('Advapi32', use_last_error=True)
-    write = library.CredWriteW
-    write.argtypes = [ctypes.POINTER(Credential), wintypes.DWORD]
-    write.restype = wintypes.BOOL
-    blob = (ctypes.c_ubyte * len(key_bytes)).from_buffer_copy(key_bytes)
-    credential = Credential(type=GENERIC, target=TARGET, blob_size=len(blob), blob=blob,
-                            persist=LOCAL_MACHINE, username=folder_id)
-    try:
-        if not write(ctypes.byref(credential), 0):
-            raise ctypes.WinError(ctypes.get_last_error())
-    finally:
-        ctypes.memset(blob, 0, len(blob))
 
 
 def configured_credentials():

@@ -1,3 +1,0 @@
-PyMuPDF>=1.26,<2
-Pillow>=11,<14
-tesserocr>=2.11,<3

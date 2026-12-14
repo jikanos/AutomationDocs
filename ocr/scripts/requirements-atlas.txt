@@ -1,2 +1,0 @@
--r requirements.txt
-pymongo>=4.11,<5
