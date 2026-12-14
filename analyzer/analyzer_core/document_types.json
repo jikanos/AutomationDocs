@@ -1,0 +1,118 @@
+{
+  "contracts": {
+    "label": "Договоры и приложения",
+    "types": {
+      "contract": "Договор или контракт",
+      "addendum": "Дополнительное соглашение",
+      "agreement": "Соглашение",
+      "specification": "Спецификация",
+      "estimate": "Смета",
+      "price_justification": "Обоснование начальной (максимальной) цены контракта (НМЦК)",
+      "bidder_declaration": "Декларация участника закупки о соответствии требованиям",
+      "appendix": "Приложение без собственного вида"
+    }
+  },
+  "transactions": {
+    "label": "Счета, акты и поставки",
+    "types": {
+      "payment_invoice": "Счёт на оплату",
+      "invoice_contract": "Счёт-договор",
+      "invoice_offer": "Счёт-оферта",
+      "vat_invoice": "Счёт-фактура",
+      "upd": "Универсальный передаточный документ",
+      "act": "Акт работ или услуг",
+      "handover_act": "Акт приёма-передачи",
+      "reconciliation_act": "Акт сверки",
+      "delivery_note": "Товарная накладная",
+      "transport_note": "Транспортная накладная",
+      "agent_report": "Отчёт агента",
+      "agent_instruction": "Поручение агенту",
+      "commercial_offer": "Коммерческое предложение"
+    }
+  },
+  "accounting": {
+    "label": "Банк, касса и бухгалтерский учёт",
+    "types": {
+      "payment_order": "Платёжное поручение",
+      "bank_statement": "Банковская выписка",
+      "transfer_application": "Заявление на перевод",
+      "payment_notice": "Уведомление об оплате",
+      "receipt": "Кассовый или товарный чек",
+      "advance_report": "Авансовый отчёт",
+      "account_analysis": "Анализ счёта",
+      "currency_order": "Поручение на покупку валюты"
+    }
+  },
+  "foreign_trade": {
+    "label": "Внешняя торговля и таможня",
+    "types": {
+      "commercial_invoice": "Инвойс",
+      "proforma_invoice": "Проформа-инвойс",
+      "air_waybill": "Авианакладная",
+      "customs_declaration": "Таможенная декларация"
+    }
+  },
+  "administration": {
+    "label": "Управление",
+    "types": {
+      "order": "Приказ",
+      "minutes": "Протокол заседания",
+      "founder_decision": "Решение учредителя",
+      "charter": "Устав",
+      "regulation": "Положение",
+      "procedure": "Порядок",
+      "rules": "Правила",
+      "instruction": "Инструкция",
+      "power_of_attorney": "Доверенность"
+    }
+  },
+  "hr": {
+    "label": "Кадры",
+    "types": {
+      "employment_contract": "Трудовой договор",
+      "staff_schedule": "Штатное расписание"
+    }
+  },
+  "education": {
+    "label": "Обучение и аттестация",
+    "types": {
+      "award": "Наградной диплом или грамота",
+      "program": "Образовательная программа",
+      "curriculum": "Учебный план",
+      "graduate_list": "Список выпускников",
+      "student_card": "Учебная карточка",
+      "assessment_sheet": "Аттестационная или зачётная ведомость",
+      "training_certificate": "Документ об обучении"
+    }
+  },
+  "correspondence": {
+    "label": "Переписка",
+    "types": {
+      "application": "Заявление",
+      "consent": "Согласие на обработку данных",
+      "gratitude_letter": "Благодарственное письмо",
+      "letter": "Письмо",
+      "notification": "Уведомление",
+      "reference": "Справка"
+    }
+  },
+  "permits": {
+    "label": "Разрешительная документация",
+    "types": {
+      "registry_extract": "Выписка из реестра",
+      "certificate": "Свидетельство",
+      "license": "Лицензия",
+      "expert_act": "Акт экспертизы",
+      "expert_opinion": "Заключение",
+      "conformity_declaration": "Декларация о соответствии"
+    }
+  },
+  "edo": {
+    "label": "Электронный документооборот",
+    "types": {
+      "edo_protocol": "Протокол обмена ЭДО",
+      "edo_confirmation": "Подтверждение оператора ЭДО",
+      "signature_extract": "Данные сертификата подписи"
+    }
+  }
+}
