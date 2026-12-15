@@ -3,8 +3,10 @@
 import argparse
 from contextlib import contextmanager
 import hashlib
+import json
 import os
 import re
+import time
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 from datetime import datetime, timedelta, timezone
@@ -19,6 +21,7 @@ from pymongo.errors import DuplicateKeyError
 from pymongo.write_concern import WriteConcern
 
 from analysis_queue import queue_diagnostics, send_event
+from source_queue import PROBE, parse_trigger, source_queue_name
 from yandex_credentials import configured_credentials
 from yandex_ocr import MAX_FILE_SIZE, MAX_IMAGE_PIXELS, MAX_PAGES, VisionOCR
 
@@ -26,7 +29,7 @@ from yandex_ocr import MAX_FILE_SIZE, MAX_IMAGE_PIXELS, MAX_PAGES, VisionOCR
 FORMATS = {"application/pdf": "PDF", "image/jpeg": "JPEG", "image/png": "PNG"}
 BSON_LIMIT = 16 * 1024 * 1024
 MODEL = "page"
-BUILD = "ocr-ymq-v4"
+BUILD = "ocr-ymq-v5"
 PUBLISH_BATCH = 5
 PROCESSING_TIMEOUT = timedelta(minutes=15)
 RETRY_DELAY = timedelta(hours=1)
@@ -98,10 +101,18 @@ def find_reusable_result(results, source_id, sha256, page_count):
 
     same_file = {"_id": {"$in": other_ids}, "source_sha256": sha256}
     # Check busy workers first so a result published between reads is still found.
-    busy = results.find_one(
-        {**same_file, "status": "processing", "until": {"$gt": datetime.now(timezone.utc)}},
-        {"_id": 1},
-    )
+    # For simultaneous identical attachments only the lowest active ID waits.
+    # Higher IDs can then defer, leaving one worker to proceed. A still-active
+    # owner might already be calling Vision, so never ignore a live claim.
+    for delay in (0, 0.5, 1.5, 3):
+        if delay:
+            time.sleep(delay)
+        busy = results.find_one(
+            {**same_file, "status": "processing", "until": {"$gt": datetime.now(timezone.utc)}},
+            {"_id": 1}, sort=[("_id", 1)],
+        )
+        if busy is None or busy["_id"] < source_id:
+            break
     ready = {
         **same_file, "model": MODEL, "status": {"$exists": False},
         "page_count": page_count, "pages": {"$size": page_count},
@@ -349,7 +360,24 @@ def publish_analysis(database, source_id, summary, *, expected=None):
     return "queued" if summary["queued"] else "event_changed"
 
 
-def run(storage, source_id=None, limit=1):
+def completed_or_excluded(results, source):
+    """Do not acknowledge a busy or deferred job as a successful duplicate."""
+    key = {"_id": source["_id"], "source_sha256": source["file"]["sha256"]}
+    row = results.find_one(key, {"model": 1, "status": 1, "page_count": 1})
+    if not row:
+        return False
+    if row.get("status") == "damaged_duplicate":
+        return True
+    count = row.get("page_count")
+    return (row.get("model") == MODEL and "status" not in row and type(count) is int and count > 0
+            and results.find_one({**key, "model": MODEL, "status": {"$exists": False},
+                                  "page_count": count, "pages": {"$size": count},
+                                  "recognized_at": {"$type": "date"}}, {"_id": 1}) is not None)
+
+
+def run(storage, source_id=None, limit=1, *, from_queue=False):
+    if from_queue and (type(source_id) is not int or source_id <= 0):
+        raise ValueError("invalid_queued_source")
     credentials = configured_credentials()
     if not credentials:
         raise ValueError("Настройте учётные данные Yandex Vision OCR")
@@ -361,8 +389,16 @@ def run(storage, source_id=None, limit=1):
         for source in select_sources(database, source_id, limit):
             summary["source_found"] = True
             try:
+                if from_queue:
+                    size = source["file"].get("size_bytes")
+                    if not isinstance(size, int) or isinstance(size, bool) or not 0 < size <= MAX_FILE_SIZE:
+                        raise ValueError("invalid_file_size")
                 status = recognize_source(storage, vision, results, source, manual=source_id is not None,
                                           enqueue=enqueue)
+                if from_queue and status == "skipped" and not completed_or_excluded(results, source):
+                    summary["last_error"] = f"{source_id} source_not_finished"
+                    summary["failed"] += 1
+                    break
             except Exception as error:
                 status = "failed"
                 summary["last_error"] = f"{source['_id']} failed at {failure_details(error)}"
@@ -386,6 +422,20 @@ def handler(event, context):
         event = {}
     if not isinstance(event, dict):
         raise ValueError("Ожидается JSON-объект или пустой запрос")
+    from_queue = False
+    if "messages" in event:
+        target = parse_trigger(event)
+        if target == PROBE:
+            result = {"build": BUILD, "result": "ocr_queue_probe", "queue_name": source_queue_name(),
+                      "analyzer_configured": queue_diagnostics()["queue_configured"]}
+            print(json.dumps(result), flush=True)
+            return result
+        if target is not None:
+            # A missing destination at cutover must not silently strand newly recognized files.
+            if not queue_diagnostics()["queue_configured"]:
+                raise RuntimeError("analyzer_queue_not_configured")
+            from_queue = True
+        event = {"source_id": target} if from_queue else {}
     source_id = event.get("source_id")
     if event.get("mode") == "backfill_analysis":
         from backfill_analysis import run_backfill
@@ -410,7 +460,15 @@ def handler(event, context):
         # A zero ID also prevents older handlers that ignore mode from starting a timer run.
         if event["mode"] == "check_queue" and ("source_id" not in event or
                 (type(source_id) is int and source_id == 0)):
-            return {"build": BUILD, **queue_diagnostics()}
+            return {"build": BUILD, **queue_diagnostics(), "source_queue_name": source_queue_name()}
+        if event == {"mode": "flush_pending"}:
+            config = queue_diagnostics()
+            if not config["queue_configured"]:
+                return {"build": BUILD, **config, "result": "queue_not_configured"}
+            summary = {"build": BUILD, "queued": 0, "queue_failed": 0}
+            with storedoc_database() as database:
+                publish_pending(database.ocr_results, summary)
+            return summary
         if (event["mode"] != "publish_analysis" or type(source_id) is not int
                 or not 0 < source_id < 2**63):
             raise ValueError("invalid_queue_request")
@@ -421,15 +479,22 @@ def handler(event, context):
         with storedoc_database() as database:
             summary["result"] = publish_analysis(database, source_id, summary)
         return summary
-    if source_id is not None and (type(source_id) is not int or source_id < 1):
+    if event and (set(event) != {"source_id"} or type(source_id) is not int or not 0 < source_id < 2**63):
         raise ValueError("source_id должен быть положительным целым числом")
     storage = CloudStorage((getattr(context, "token", None) or {}).get("access_token"))
-    summary = run(storage, source_id)
+    if from_queue:
+        summary = run(storage, source_id, from_queue=True)
+        summary["source_id"] = source_id
+    else:
+        summary = run(storage, source_id)
     summary.update(build=BUILD, queue_enabled=bool(os.environ.get("OCR_ANALYZER_QUEUE_URL", "").strip()))
     summary.setdefault("queued", 0)
     summary.setdefault("queue_failed", 0)
-    if summary["failed"] or (source_id is not None and not summary["source_found"]):
+    if (summary["failed"] or (source_id is not None and not summary["source_found"])
+            or (from_queue and summary["queue_failed"])):
         raise RuntimeError(f"OCR invocation failed: {summary}")
+    if from_queue:
+        print(json.dumps(summary), flush=True)
     return summary
 
 

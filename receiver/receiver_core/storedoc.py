@@ -6,10 +6,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .diagnostics import ReceiverError
+from .ocr_queue import eligible
 
 
 class StoreDoc:
-    def __init__(self, client, database):
+    def __init__(self, client, database, *, ocr_enabled=False):
         from pymongo.write_concern import WriteConcern
 
         self.client = client
@@ -18,6 +19,7 @@ class StoreDoc:
         self.sources = db["sources"]
         self.counters = db["counters"]
         self.reservations = db["source_reservations"]
+        self.ocr_outbox = db["ocr_outbox"] if ocr_enabled else None
 
     def prepare(self):
         if not self.client.admin.command("hello").get("setName"):
@@ -29,6 +31,8 @@ class StoreDoc:
         self.sources.create_index("receipt_id")
         self.sources.create_index("file.sha256")
         self.reservations.create_index([("message_id", 1), ("attachment_index", 1)], unique=True)
+        if self.ocr_outbox is not None:
+            self.ocr_outbox.create_index([("available_at", 1), ("_id", 1)])
         for collection in ("receipts", "sources"):
             self.counters.update_one(
                 {"_id": collection}, {"$setOnInsert": {"sequence": 0}}, upsert=True
@@ -96,6 +100,12 @@ class StoreDoc:
                     ],
                     session=session,
                 )
+                if self.ocr_outbox is not None:
+                    # Only this transaction's new originals are eligible. No network I/O here.
+                    now = datetime.now(timezone.utc)
+                    jobs = [{"_id": sid, "available_at": now} for sid, file in files if eligible(file)]
+                    if jobs:
+                        self.ocr_outbox.insert_many(jobs, session=session)
             self.reservations.delete_many({"message_id": receipt["message_id"]}, session=session)
             return True
 

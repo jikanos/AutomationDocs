@@ -5,6 +5,7 @@ import os
 import re
 import sys
 
+from receiver_core import ocr_queue
 from receiver_core.diagnostics import ReceiverError, error_summary, report
 from receiver_core.gmail import Gmail, gmail_service
 from receiver_core.object_storage import ObjectStorage
@@ -37,18 +38,26 @@ def execute(context=None):
         ]
         if (bucket or any(configured)) and (not bucket or not all(configured)):
             raise ReceiverError("StoreDoc and Object Storage must be configured together")
+        enqueue = ocr_queue.enabled()
+        if enqueue and not bucket:
+            raise ReceiverError("OCR queue requires StoreDoc and Object Storage")
         if bucket:
             token = (getattr(context, "token", None) or {}).get("access_token")
             storage = ObjectStorage(bucket, token)
             stage = "storedoc"
             with storedoc_client() as client:
-                database = StoreDoc(client, os.environ["RECEIVER_STOREDOC_DATABASE"])
+                database = StoreDoc(client, os.environ["RECEIVER_STOREDOC_DATABASE"], ocr_enabled=enqueue)
                 database.prepare()
                 stage = "receive"
-                with gmail_service() as service:
-                    return run(Gmail(service), account=account, query=query, limit=limit,
-                               storage=storage, database=database, max_pages=max_pages,
-                               stop_words=stop_words)
+                try:
+                    with gmail_service() as service:
+                        summary = run(Gmail(service), account=account, query=query, limit=limit,
+                                      storage=storage, database=database, max_pages=max_pages,
+                                      stop_words=stop_words)
+                finally:
+                    # A previously committed job can be sent even when Gmail is unavailable.
+                    delivery = ocr_queue.flush_outbox(database.ocr_outbox) if enqueue else {}
+                return {**summary, **delivery}
         stage = "receive"
         with gmail_service() as service:
             return run(Gmail(service), account=account, query=query, limit=limit,
@@ -60,7 +69,19 @@ def execute(context=None):
 
 
 def handler(event, context):
-    result = execute(context)
+    if isinstance(event, dict) and "mode" in event:
+        if event == {"mode": "check_ocr_queue"}:
+            result = {"status": "ok", **ocr_queue.queue_diagnostics()}
+        elif event == {"mode": "test_ocr_queue"}:
+            try:
+                ocr_queue.send_probe()
+                result = {"status": "ok", "probe": "ocr-v1", "ocr_queued": 1}
+            except ReceiverError as exc:
+                result = {"status": "failed", "ocr_queued": 0, "ocr_queue_error": str(exc)}
+        else:
+            result = {"status": "failed", "detail": "invalid_mode"}
+    else:
+        result = execute(context)
     return {
         "statusCode": 200 if result["status"] == "ok" else 502,
         "headers": {"Content-Type": "application/json"},

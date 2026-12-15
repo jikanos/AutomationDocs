@@ -8,12 +8,15 @@
 
 ## Структура кода
 
+[Настройка очереди для новых источников](../ocr/QUEUE.md) · [Проверка без обработки писем](../ocr/QUEUE.md#проверка-доставки)
+
 - [`receiver.py`](receiver.py) — точка входа Cloud Functions и настройки запуска.
 - `receiver_core/pipeline.py` — обработка писем и вложений.
 - `receiver_core/gmail.py` — Gmail API, письмо и вложения.
 - `receiver_core/filters.py` — стоп-слова и размеры изображений.
 - `receiver_core/object_storage.py` — загрузка оригиналов и сверка SHA‑256.
-- `receiver_core/storedoc.py` — запись поступлений, материалов и счётчиков.
+- `receiver_core/storedoc.py` — запись поступлений, материалов, счётчиков и заданий на распознавание.
+- `receiver_core/ocr_queue.py` — отправка в Yandex Message Queue после записи в StoreDoc.
 - `receiver_core/diagnostics.py` — журнал и сведения об ошибках.
 
 ## Локальные тесты
@@ -39,6 +42,8 @@
 | `RECEIVER_STOREDOC_DATABASE` | `automationdocs`. |
 | `RECEIVER_STOREDOC_USER` | `receiver_gmail`. |
 | `RECEIVER_STOREDOC_PASSWORD` | Привязка ключа с паролем из текущей версии секрета пользователя `receiver_gmail` в Lockbox. Сервисному аккаунту функции нужна роль `lockbox.payloadViewer` на этот секрет. |
+| `RECEIVER_OCR_QUEUE_URL` | URL рабочей входной очереди OCR. Без него приёмщик работает с прежними настройками, задания не создаёт. |
+| `RECEIVER_YMQ_ACCESS_KEY_ID`, `RECEIVER_YMQ_SECRET_ACCESS_KEY` | Привязки Lockbox для статического ключа отправителя YMQ с ролью `ymq.writer`. |
 | `RECEIVER_STORAGE_BUCKET` | Имя закрытого бакета для оригиналов. На бакете сервисному аккаунту функции нужна роль `storage.uploader`. |
 | `GOOGLE_CLIENT_ID` | ID OAuth-клиента Google с включённым Gmail API. |
 | `GOOGLE_CLIENT_SECRET`, `GMAIL_REFRESH_TOKEN` | Привязки существующего секрета Gmail в Lockbox. |
@@ -54,7 +59,7 @@
 Из каталога `receiver` выполните:
 
 ```sh
-python -m zipfile -c receiver-cloud-function.zip receiver.py receiver_core requirements.txt RootCA.pem
+python -B build_cloud_zip.py receiver-gmail-ymq-v1.zip
 ```
 
 В редакторе Cloud Functions выберите источник кода **ZIP-архив**, загрузите архив и сохраните новую версию. Для переменных `GOOGLE_CLIENT_SECRET`, `GMAIL_REFRESH_TOKEN` и `RECEIVER_STOREDOC_PASSWORD` используйте раздел **Секреты Yandex Lockbox**.
