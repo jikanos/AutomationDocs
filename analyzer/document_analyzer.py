@@ -1,17 +1,21 @@
-"""Analyze one source, on demand or from a Yandex Message Queue trigger."""
+"""Analyze a source from YMQ or manually retry an explicit list of failed analyses."""
 
 import json
 import os
 import re
 import secrets
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from analyzer_core.ai_studio import analyze, prepare_pages, result_status
-from analyzer_core.contract import ContractError
+from analyzer_core.contract import ContractError, build_analysis, decode_answer
 
 BSON_LIMIT = 16 * 1024 * 1024
 CLAIM_DURATION = timedelta(minutes=4)
+# Reserve time for one final 90-second generation and StoreDoc I/O in a 3-minute invocation.
+RETRY_START_WINDOW = 65
+MAX_RETRY_SOURCES = 20
 YMQ_EVENT = "yandex.cloud.events.messagequeue.QueueMessage"
 
 
@@ -44,9 +48,31 @@ def parse_event(event):
     if type(source_id) is not int or not 0 < source_id < 2**63:
         raise ContractError("invalid_source_id")
     mode = event.get("mode", "check")
-    if mode not in ("check", "write"):
+    if mode not in ("check", "write", "reparse"):
         raise ContractError("invalid_mode")
     return source_id, mode
+
+
+def parse_retry(event):
+    """Only explicit manual batches may replace a previously saved answer."""
+    if set(event) != {"mode", "retry_id", "source_ids"}:
+        raise ContractError("invalid_retry_event")
+    retry_id, ids = event["retry_id"], event["source_ids"]
+    if not isinstance(retry_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", retry_id):
+        raise ContractError("invalid_retry_id")
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= MAX_RETRY_SOURCES
+            or any(type(i) is not int or not 0 < i < 2**63 for i in ids)
+            or len(set(ids)) != len(ids)):
+        raise ContractError("invalid_source_ids")
+    return retry_id, ids
+
+
+def _retryable(saved):
+    # Older YandexGPT records have no explicit analysis.status.
+    return (isinstance(saved, dict) and saved.get("documents") == []
+            and (saved.get("status") == "failed"
+                 or (saved.get("status") is None and saved.get("completion_status") in
+                     ("ALTERNATIVE_STATUS_CONTENT_FILTER", "ALTERNATIVE_STATUS_TRUNCATED_FINAL"))))
 
 
 def parse_message(event):
@@ -95,13 +121,78 @@ def analysis_state(ocr):
     return "failed" if "analysis_error" in ocr else "pending"
 
 
-def run_one(db, source_id, mode, context, *, event_id=None):
+def _ocr_snapshot(ocr):
+    return {
+        **{k: ocr[k] for k in ("_id", "model", "source_sha256", "recognized_at", "page_count")},
+        "status": {"$exists": False}, "pages": {"$size": ocr["page_count"]},
+    }
+
+
+def _reparse(db, ocr, source):
+    """Repair only empty results. No claim, queue operation or model request."""
+    source_id = ocr["_id"]
+    saved = ocr["analysis"]
+    summary = {"source_id": source_id, "written": 0, "tokens": 0}
+    if "analysis_claim" in ocr:
+        return {**summary, "result": "busy_or_changed"}
+    if not isinstance(saved, dict) or not isinstance(saved.get("raw_response"), str):
+        return {**summary, "result": "no_saved_response"}
+    if saved.get("documents", []) != [] or saved.get("status") not in (None, "failed"):
+        return {**summary, "result": "already_analyzed", "analysis_status": analysis_state(ocr)}
+    unchanged = {**summary, "result": "not_recoverable", "analysis_status": "failed"}
+    if saved.get("completion_status") not in ("stop", "ALTERNATIVE_STATUS_FINAL"):
+        return unchanged
+    pages = ocr.get("pages")
+    if (not isinstance(pages, list) or not pages or type(ocr.get("page_count")) is not int
+            or len(pages) != ocr["page_count"]):
+        raise ContractError("page_count_mismatch")
+    docs = build_analysis(source_id, decode_answer(saved["raw_response"]), pages)["documents"]
+    if not docs:
+        return unchanged
+    repaired = {**saved, "documents": docs, "status": "completed"}
+    if _bson_size({**ocr, "analysis": repaired}) > BSON_LIMIT:
+        raise ContractError("analysis_too_large")
+    if not db.sources.find_one(source, {"_id": 1}):
+        return {**summary, "result": "source_changed"}
+    # Compare the complete prior answer, including its raw text and any existing metadata.
+    result = db.ocr_results.update_one(
+        {**_ocr_snapshot(ocr), "analysis": {"$eq": saved}, "analysis_claim": {"$exists": False}},
+        {"$set": {"analysis.documents": docs, "analysis.status": "completed"}},
+        upsert=False,
+    )
+    if result.matched_count != 1:
+        return {**summary, "result": "snapshot_changed"}
+    return {**summary, "result": "reparsed", "written": 1, "documents": len(docs),
+            "analysis_status": "completed"}
+
+
+def run_one(db, source_id, mode, context, *, event_id=None, retry_id=None):
     """Check first, then optionally issue one paid call and one conditional update."""
     summary = {"source_id": source_id, "written": 0}
     ocr = db.ocr_results.find_one({"_id": source_id})
     if not ocr or "status" in ocr or ocr.get("model") != "page":
         return {**summary, "result": "ocr_not_ready"}
-    if "analysis" in ocr:
+    retry = mode == "retry_failed"
+    if retry:
+        if event_id is not None or not retry_id:
+            raise ContractError("invalid_retry_event")
+        previous = ocr.get("analysis")
+        if not _retryable(previous):
+            return {**summary, "result": "not_retryable"}
+        if ocr.get("analysis_retry_id") == retry_id:
+            return {**summary, "result": "already_attempted"}
+        if "analysis_event" in ocr:
+            return {**summary, "result": "busy_or_changed"}
+        # Only the in-memory input loses analysis. The old reply stays in StoreDoc.
+        ocr = ocr.copy()
+        del ocr["analysis"]
+    elif mode == "reparse":
+        if event_id is not None:
+            raise ContractError("invalid_mode")
+        if "analysis" not in ocr:
+            return {**summary, "result": "no_saved_response", "tokens": 0,
+                    "analysis_status": analysis_state(ocr)}
+    elif "analysis" in ocr:
         return {**summary, "result": "already_analyzed", "analysis_status": analysis_state(ocr)}
     if event_id is not None and (ocr.get("analysis_event") or {}).get("id") != event_id:
         return {**summary, "result": "obsolete_event"}
@@ -114,11 +205,14 @@ def run_one(db, source_id, mode, context, *, event_id=None):
     if not db.sources.find_one(source, {"_id": 1}):
         return {**summary, "result": "source_mismatch"}
 
+    if mode == "reparse":
+        return _reparse(db, ocr, source)
+
     pages = prepare_pages(ocr)
     if mode == "check":
         return {**summary, "result": "ready", "analysis_status": analysis_state(ocr), "pages": len(pages),
                 "characters": sum(len(p["text"]) for p in pages)}
-    if mode != "write":
+    if mode != "write" and not retry:
         raise ContractError("invalid_mode")
     token = (getattr(context, "token", None) or {}).get("access_token")
     folder = getattr(context, "function_folder_id", None)
@@ -127,16 +221,21 @@ def run_one(db, source_id, mode, context, *, event_id=None):
 
     # Manual and triggered writes share a lease. An interrupted worker cannot publish
     # after its lease was taken over, even if the underlying OCR is unchanged.
-    snapshot = {k: ocr[k] for k in ("_id", "model", "source_sha256", "recognized_at", "page_count")}
-    snapshot.update(status={"$exists": False}, analysis={"$exists": False},
-                    pages={"$size": ocr["page_count"]})
+    snapshot = {**_ocr_snapshot(ocr), "analysis": {"$exists": False}}
     if event_id is not None:
         snapshot["analysis_event.id"] = event_id
     now = datetime.now(timezone.utc)
     claim = {"id": secrets.token_hex(12), "until": now + CLAIM_DURATION}
+    reservation = {"analysis_claim": claim}
+    if retry:
+        snapshot.update(analysis={"$eq": previous}, analysis_event={"$exists": False})
+        reservation["analysis_retry_id"] = retry_id
+    acquire = {**snapshot, "$or": [{"analysis_claim": {"$exists": False}}, {"analysis_claim.until": {"$lte": now}}]}
+    if retry:
+        # Even if the worker times out after payment, replaying this batch skips this ID.
+        acquire["analysis_retry_id"] = {"$ne": retry_id}
     acquired = db.ocr_results.find_one_and_update(
-        {**snapshot, "$or": [{"analysis_claim": {"$exists": False}}, {"analysis_claim.until": {"$lte": now}}]},
-        {"$set": {"analysis_claim": claim}}, projection={"_id": 1}, upsert=False,
+        acquire, {"$set": reservation}, projection={"_id": 1}, upsert=False,
     )
     if acquired is None:
         return {**summary, "result": "busy_or_changed"}
@@ -146,18 +245,22 @@ def run_one(db, source_id, mode, context, *, event_id=None):
     try:
         analysis, usage = analyze(ocr, folder, iam_token=token)
         summary.update(tokens=usage["totalTokens"], documents=len(analysis["documents"]))
+        clear = {"analysis_claim": "", "analysis_event": "", "analysis_error": ""}
+        if retry:
+            if analysis["status"] != "completed" or not analysis["documents"]:
+                return {**summary, "result": "previous_kept"}
+            snapshot["analysis_retry_id"] = retry_id
+            clear["analysis_retry_id"] = ""
         final = {**ocr, "analysis": analysis}
-        final.pop("analysis_claim", None)
-        final.pop("analysis_event", None)
-        final.pop("analysis_error", None)
+        for field in clear:
+            final.pop(field, None)
         if _bson_size(final) > BSON_LIMIT:
             raise ContractError("analysis_too_large")
         if not db.sources.find_one(source, {"_id": 1}):
             return {**summary, "result": "source_changed"}
         updated = db.ocr_results.update_one(
             {**snapshot, **owner},
-            {"$set": {"analysis": analysis},
-             "$unset": {"analysis_claim": "", "analysis_event": "", "analysis_error": ""}},
+            {"$set": {"analysis": analysis}, "$unset": clear},
             upsert=False,
         )
         if updated.matched_count != 1:
@@ -176,13 +279,50 @@ def run_one(db, source_id, mode, context, *, event_id=None):
         if not summary["written"]:
             # The guard also protects another worker after an ambiguous write timeout.
             cleanup = {"$unset": {"analysis_claim": ""}}
-            if error_code:
+            if error_code and not retry:
                 cleanup["$set"] = {"analysis_error": error_code}
             db.ocr_results.update_one(owner, cleanup, upsert=False)
 
 
+def retry_batch(db, ids, retry_id, context, started):
+    """Run sequentially so that a manual batch does not fan out into concurrent paid calls."""
+    report = {"mode": "retry_failed", "selected": len(ids), "written": 0, "documents": 0,
+              "tokens": 0, "written_ids": [], "skipped": {}, "failed": {}, "remaining": []}
+    for index, source_id in enumerate(ids):
+        if time.monotonic() - started >= RETRY_START_WINDOW:
+            report["remaining"] = ids[index:]
+            break
+        try:
+            row = run_one(db, source_id, "retry_failed", context, retry_id=retry_id)
+        except ContractError as exc:
+            report["failed"][str(source_id)] = exc.code
+            # The cost of a failed call can be unknown. Stop on shared service failures.
+            if exc.code.startswith(("http_", "network_error_")) or exc.code == "missing_function_identity":
+                report["tokens"] = None
+                report["remaining"] = ids[index+1:]
+                break
+            continue
+        if report["tokens"] is not None and "tokens" in row:
+            report["tokens"] = report["tokens"] + row["tokens"] if row["tokens"] is not None else None
+        if row["written"]:
+            report["written"] += 1
+            report["documents"] += row["documents"]
+            report["written_ids"].append(source_id)
+        elif row["result"] in ("already_attempted", "not_retryable"):
+            report["skipped"][str(source_id)] = row["result"]
+        else:
+            report["failed"][str(source_id)] = row["result"]
+    return report
+
+
 def handler(event, context):
     try:
+        if isinstance(event, dict) and event.get("mode") == "retry_failed":
+            retry_id, ids = parse_retry(event)
+            started = time.monotonic()
+            with _connect() as client:
+                return retry_batch(client[os.environ["ANALYZER_STOREDOC_DATABASE"]], ids,
+                                   retry_id, context, started)
         event_id = None
         if isinstance(event, dict) and "messages" in event:
             source_id, event_id = parse_message(event)

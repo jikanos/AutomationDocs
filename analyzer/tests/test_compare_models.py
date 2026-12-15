@@ -81,6 +81,14 @@ class CompareTests(TestCase):
             item = pilot.summarize(1, self.pages, next(iter(pilot.MODELS)), response)
             self.assertEqual(item["result"], expected)
 
+    def test_markdown_matches_the_cloud_parser(self):
+        reply = completion()
+        msg = reply["choices"][0]["message"]
+        msg["content"] = "```json\n" + msg["content"] + "\n```"
+        summary = pilot.summarize(1, self.pages, next(iter(pilot.MODELS)), reply)
+        self.assertEqual(summary["result"], "parsed")
+        self.assertTrue(summary["coverage"])
+
     def test_gap_in_result(self):
         item = pilot.summarize(1, self.pages + [{"page": 4, "text": "blank"}],
                                next(iter(pilot.MODELS)), completion())

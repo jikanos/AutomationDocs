@@ -9,7 +9,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from analyzer_core.ai_studio import ENDPOINT, make_body, prepare_pages
-from analyzer_core.contract import ANALYSIS_SCHEMA, CONTENT_TYPES, DOCUMENT_TYPES, ContractError, build_analysis
+from analyzer_core.contract import ANALYSIS_SCHEMA, CONTENT_TYPES, DOCUMENT_TYPES, ContractError, build_analysis, decode_answer
 
 # RUB per 1000 input, cached input, output tokens. Estimates only.
 MODELS = {"qwen3.6-35b-a3b": (0.20, 0.05, 0.30), "deepseek-v4.1-flash": (0.30, 0.075, 0.50)}
@@ -83,9 +83,8 @@ def summarize(source_id, pages, model, response):
         return dict(result, result="empty")
     if raw.strip().startswith("Я не могу обсуждать эту тему"):
         return dict(result, result="refused")
-    try:
-        answer = json.loads(raw)
-    except ValueError:
+    answer = decode_answer(raw)
+    if answer is None:
         return dict(result, result="invalid_json")
     docs = build_analysis(source_id, answer, pages)["documents"]
     if not docs or len(docs) != len(answer["documents"]):

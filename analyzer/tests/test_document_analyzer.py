@@ -366,3 +366,212 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(again["analysis_status"], "failed")
             self.assertNotIn("private refusal", str(log.call_args_list))
         self.request.assert_called_once()
+
+    def _failed_answer(self, raw=None):
+        if raw is None:
+            raw = "```json\n" + json.dumps(sample_reply()) + "\n```"
+        return {"raw_response": raw, "completion_status": "stop", "documents": [],
+                "model": "deepseek-v4.1-flash", "status": "failed", "preserve": "extra"}
+
+    def test_reparse_only_updates_derived_fields_and_is_idempotent(self):
+        event = {"source_id": 1, "mode": "reparse"}
+        saved = self._failed_answer()
+        self.ocr["analysis"] = saved
+        before = deepcopy(self.ocr)
+        result = worker.handler(event, None)
+        self.assertEqual(result, {"source_id": 1, "result": "reparsed", "analysis_status": "completed",
+                                  "written": 1, "tokens": 0, "documents": 2})
+        self.assertEqual(before, self.ocr)
+        predicate, updates = self.update.call_args.args
+        self.assertEqual(predicate, {
+            "_id": 1, "model": "page", "source_sha256": "a"*64, "recognized_at": self.ocr["recognized_at"],
+            "page_count": 3, "pages": {"$size": 3}, "status": {"$exists": False},
+            "analysis": {"$eq": before["analysis"]}, "analysis_claim": {"$exists": False},
+        })
+        self.assertEqual(self.update.call_args.kwargs, {"upsert": False})
+        self.assertEqual(set(updates), {"$set"})
+        self.assertEqual(set(updates["$set"]), {"analysis.documents", "analysis.status"})
+        self.assertEqual(updates["$set"]["analysis.status"], "completed")
+        docs = updates["$set"]["analysis.documents"]
+        self.assertEqual(docs[1]["category"], "transactions")
+        self.assertTrue(docs[0]["filename"].endswith("2026-12-14.pdf"))
+        self.ocr["analysis"] = saved | {"status": "completed", "documents": docs}
+        self.size.assert_called_once_with(self.ocr)
+        self.assertEqual(worker.handler(event, None)["result"], "already_analyzed")
+        self.assertEqual(worker.handler({"source_id": 1, "mode": "write"}, self.ctx)["result"],
+                         "already_analyzed")
+        self.update.assert_called_once()
+        self.request.assert_not_called()
+        self.db.ocr_results.find_one_and_update.assert_not_called()
+
+    def test_reparse_legacy_raw_json(self):
+        self.ocr["analysis"] = {"raw_response": json.dumps(sample_reply()),
+                                "completion_status": "ALTERNATIVE_STATUS_FINAL"}
+        self.assertEqual(worker.handler({"source_id": 1, "mode": "reparse"}, None)["documents"], 2)
+        self.request.assert_not_called()
+
+    def test_reparse_skips_missing_unusable_or_protected_results(self):
+        event = {"source_id": 1, "mode": "reparse"}
+        saved = self._failed_answer()
+        for fields, outcome in [
+            ({}, "no_saved_response"),
+            ({"analysis": None}, "no_saved_response"),
+            ({"analysis": {}}, "no_saved_response"),
+            ({"analysis": saved | {"documents": [{"from": 1}]}}, "already_analyzed"),
+            ({"analysis": saved | {"status": "completed"}}, "already_analyzed"),
+            ({"analysis": saved, "analysis_claim": {"id": "busy"}}, "busy_or_changed"),
+            ({"analysis": saved, "status": "processing"}, "ocr_not_ready"),
+            *[({"analysis": self._failed_answer(raw)}, "not_recoverable")
+              for raw in ("", "refused", "```json\n{", '{"documents":[]}', '{"documents":[1]}')],
+            *[({"analysis": saved | {"completion_status": reason}}, "not_recoverable")
+              for reason in ("content_filter", "ALTERNATIVE_STATUS_CONTENT_FILTER", "length", None)],
+        ]:
+            with self.subTest(outcome=outcome):
+                self.db.ocr_results.find_one.return_value = self.ocr | fields
+                result = worker.handler(event, self.ctx)
+                self.assertEqual(result["result"], outcome)
+                self.assertEqual(result["written"], 0)
+        self.request.assert_not_called()
+        self.update.assert_not_called()
+        self.db.ocr_results.find_one_and_update.assert_not_called()
+
+    def test_reparse_guards_source_bson_size_and_concurrent_changes(self):
+        event = {"source_id": 1, "mode": "reparse"}
+        self.ocr["analysis"] = self._failed_answer()
+        self.ocr["page_count"] = 2
+        with self.assertRaisesRegex(RuntimeError, "page_count_mismatch"):
+            worker.handler(event, None)
+        self.ocr["page_count"] = 3
+        self.size.return_value = worker.BSON_LIMIT + 1
+        with self.assertRaisesRegex(RuntimeError, "analysis_too_large"):
+            worker.handler(event, None)
+        self.size.return_value = 10
+        self.db.sources.find_one.side_effect = [None, {"_id": 1}, None, {"_id": 1}, {"_id": 1}]
+        self.assertEqual(worker.handler(event, None)["result"], "source_mismatch")
+        self.assertEqual(worker.handler(event, None)["result"], "source_changed")
+        self.update.assert_not_called()
+        self.update.return_value.matched_count = 0
+        result = worker.handler(event, None)
+        self.assertEqual(result["result"], "snapshot_changed")
+        self.assertEqual(result["written"], 0)
+        self.update.assert_called_once()
+        self.request.assert_not_called()
+
+    def test_queue_cannot_request_reparse(self):
+        event = self.queue_event(1)
+        event["messages"][0]["details"]["message"]["body"] = json.dumps(
+            {"source_id": 1, "event_id": "e"*24, "mode": "reparse"})
+        with self.assertRaisesRegex(RuntimeError, "invalid_message"):
+            worker.handler(event, self.ctx)
+        self.client.assert_not_called()
+        self.request.assert_not_called()
+
+    def _retry_event(self, *ids):
+        return {"mode": "retry_failed", "retry_id": "archive_1", "source_ids": list(ids)}
+
+    def test_retry_rejects_bad_batch_before_connecting(self):
+        for event in (self._retry_event(), self._retry_event(1, 1), self._retry_event(2**63),
+                      self._retry_event(1, False), self._retry_event(0), self._retry_event("1"),
+                      self._retry_event(*range(1, 22)), self._retry_event(1) | {"retry_id": ""},
+                      self._retry_event(1) | {"retry_id": "a/b"},
+                      self._retry_event(1) | {"source_id": 1}, self._retry_event(1) | {"messages": []},
+                      {"mode": "retry_failed", "source_ids": [1]}):
+            with self.subTest(event=event), self.assertRaises(RuntimeError):
+                worker.handler(event, self.ctx)
+        self.client.assert_not_called()
+        self.request.assert_not_called()
+
+    def test_retry_legacy_empty_results_only_after_success(self):
+        for reason in ("ALTERNATIVE_STATUS_CONTENT_FILTER", "ALTERNATIVE_STATUS_TRUNCATED_FINAL"):
+            self.request.reset_mock()
+            self.request.return_value = response(sample_reply())
+            self.update.reset_mock()
+            saved = {"completion_status": reason, "raw_response": "private", "documents": []}
+            self.ocr["analysis"] = saved
+            before = deepcopy(self.ocr)
+            result = worker.handler(self._retry_event(1), self.ctx)
+            self.assertEqual(self.ocr, before)
+            self.assertEqual(result["written_ids"], [1])
+            self.assertEqual(result["tokens"], 1000)
+            self.assertEqual(result["documents"], 2)
+            self.assertEqual(result["remaining"], [])
+            self.assertNotIn("private", str(result))
+            self.request.assert_called_once()
+            self.assertNotIn(b"private", self.request.call_args.args[0].data)
+            reserve, mark = self.db.ocr_results.find_one_and_update.call_args.args
+            self.assertEqual(reserve["analysis"], {"$eq": before["analysis"]})
+            self.assertEqual(reserve["analysis_event"], {"$exists": False})
+            self.assertEqual(reserve["analysis_retry_id"], {"$ne": "archive_1"})
+            self.assertEqual(set(mark["$set"]), {"analysis_retry_id", "analysis_claim"})
+            self.assertEqual(mark["$set"]["analysis_retry_id"], "archive_1")
+            self.update.assert_called_once()
+            condition, update = self.update.call_args.args
+            self.assertEqual(condition["analysis"], {"$eq": before["analysis"]})
+            self.assertEqual(condition["analysis_retry_id"], "archive_1")
+            self.assertEqual(condition["analysis_claim.id"], mark["$set"]["analysis_claim"]["id"])
+            self.assertEqual(update["$set"]["analysis"]["status"], "completed")
+            self.assertIn("analysis_retry_id", update["$unset"])
+
+    def test_retry_preserves_prior_reply_after_refusal_invalid_json_or_length(self):
+        self.ocr["analysis"] = self._failed_answer("private")
+        before = deepcopy(self.ocr)
+        for reply in (response(None, "content_filter", raw="refused"), response(None, raw="{"),
+                      response(sample_reply(), "length"), response({"documents": []})):
+            self.update.reset_mock()
+            self.request.return_value = reply
+            result = worker.handler(self._retry_event(1), self.ctx)
+            self.assertEqual(result["written"], 0)
+            self.assertEqual(result["failed"], {"1": "previous_kept"})
+            self.assertEqual(self.ocr, before)
+            self.update.assert_called_once()
+            self.assertEqual(self.update.call_args.args[1], {"$unset": {"analysis_claim": ""}})
+
+    def test_retry_skips_success_missing_queued_and_same_batch(self):
+        saved = self._failed_answer()
+        for fields, reason in [
+            ({}, "not_retryable"), ({"analysis": None}, "not_retryable"),
+            ({"analysis": {"documents": []}}, "not_retryable"),
+            ({"analysis": saved | {"status": "completed"}}, "not_retryable"),
+            ({"analysis": saved | {"documents": [{"from": 1}]}}, "not_retryable"),
+            ({"analysis": saved, "analysis_event": {"id": "stale"}}, "busy_or_changed"),
+            ({"analysis": saved, "analysis_retry_id": "archive_1"}, "already_attempted"),
+        ]:
+            self.db.ocr_results.find_one.return_value = self.ocr | fields
+            result = worker.handler(self._retry_event(1), self.ctx)
+            self.assertEqual((result["skipped"] or result["failed"])["1"], reason)
+        self.update.assert_not_called()
+        self.request.assert_not_called()
+        self.db.ocr_results.find_one_and_update.assert_not_called()
+
+    def test_retry_stops_after_network_failure_and_releases_only_claim(self):
+        self.ocr["analysis"] = self._failed_answer("private")
+        self.request.side_effect = TimeoutError("private")
+        result = worker.handler(self._retry_event(1, 2, 3), self.ctx)
+        self.assertEqual(result["failed"], {"1": "network_error_TimeoutError"})
+        self.assertEqual(result["remaining"], [2, 3])
+        self.assertIsNone(result["tokens"])
+        self.assertNotIn("private", str(result))
+        self.request.assert_called_once()
+        self.assertEqual(self.update.call_args.args[1], {"$unset": {"analysis_claim": ""}})
+
+    def test_retry_rejects_races_and_never_charges_for_busy_record(self):
+        self.ocr["analysis"] = self._failed_answer()
+        self.db.ocr_results.find_one_and_update.return_value = None
+        result = worker.handler(self._retry_event(1), self.ctx)
+        self.assertEqual(result["failed"], {"1": "busy_or_changed"})
+        self.request.assert_not_called()
+        self.db.ocr_results.find_one_and_update.return_value = {"_id": 1}
+        self.update.return_value.matched_count = 0
+        result = worker.handler(self._retry_event(1), self.ctx)
+        self.assertEqual(result["failed"], {"1": "snapshot_changed"})
+        self.assertEqual(result["written"], 0)
+        self.assertEqual(self.update.call_args.args[1], {"$unset": {"analysis_claim": ""}})
+
+    def test_retry_time_limit_returns_unstarted_ids(self):
+        self.ocr["analysis"] = self._failed_answer()
+        with patch.object(worker, "time") as clock:
+            clock.monotonic.side_effect = [0, 0, worker.RETRY_START_WINDOW]
+            result = worker.handler(self._retry_event(1, 2, 3), self.ctx)
+        self.assertEqual(result["remaining"], [2, 3])
+        self.assertEqual(result["written_ids"], [1])
+        self.request.assert_called_once()

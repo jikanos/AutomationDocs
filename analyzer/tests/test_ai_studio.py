@@ -76,6 +76,34 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(result["documents"][1]["category"], "transactions")
         self.assertTrue(result["documents"][0]["filename"].endswith("S1-P1-2 — 2026-12-14.pdf"))
 
+    def test_single_markdown_block_and_unmodified_raw_response(self, send):
+        answer = sample_reply()
+        answer["documents"][1]["title"] = "Акт с символами ```"
+        data = json.dumps(answer, ensure_ascii=False)
+        for raw in (data, "\ufeff  " + data, "```json\n" + data + "\n```",
+                    "  \r\n``` JSON \r\n" + data + "\r\n```  ",
+                    "```\n" + data + "\n```", "~~~json\n" + data + "\n~~~"):
+            with self.subTest(prefix=raw[:12]):
+                send.return_value = response(None, raw=raw)
+                result, _ = analyze(SAMPLE, "folder", "dummy")
+                self.assertEqual(result["status"], "completed")
+                self.assertEqual(len(result["documents"]), 2)
+                self.assertEqual(result["documents"][1]["title"], "Акт с символами ```")
+                self.assertEqual(result["raw_response"], raw)
+
+    def test_no_guessing_from_partial_or_ambiguous_markdown(self, send):
+        data = json.dumps(sample_reply())
+        block = "```json\n" + data + "\n```"
+        for raw in (block[:-3], block + "\n" + block, "Answer:\n" + block,
+                    block + "\nmore", block.replace("json", "python"),
+                    block[:-3] + "~~~", "```json\n{bad}\n```"):
+            with self.subTest(prefix=raw[:12]):
+                send.return_value = response(None, raw=raw)
+                result, _ = analyze(SAMPLE, "folder", "dummy")
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(result["documents"], [])
+                self.assertEqual(result["raw_response"], raw)
+
     def test_timeout_never_resends_or_discloses_request_data(self, send):
         for error in (TimeoutError("private"), URLError(TimeoutError("private"))):
             with self.subTest(error=type(error).__name__):

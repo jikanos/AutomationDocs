@@ -1,6 +1,7 @@
 """Input text and output contract for one document analysis request."""
 
 import json
+import re
 from pathlib import Path
 
 from .filenames import pdf_filename
@@ -109,6 +110,17 @@ def _document(source_id, item, page_count):
         # A bad date or page range only prevents deriving a filename.
         pass
     return {**doc, "category": category, "title": title, "counterparty": party, "filename": filename}
+
+
+def decode_answer(raw: str) -> dict | None:
+    """Accept an entire JSON object, optionally wrapped in one Markdown fence."""
+    text = raw.strip().removeprefix("\ufeff").strip()
+    block = re.fullmatch(r"(```|~~~)(?:[ \t]*json)?\s*(\{.*\})\s*\1", text, re.IGNORECASE | re.DOTALL)
+    try:
+        answer = json.loads(block[2] if block else text)
+    except (ValueError, RecursionError):
+        return None
+    return answer if isinstance(answer, dict) else None
 
 
 def build_analysis(source_id: int, answer, pages: list[dict]) -> dict:
