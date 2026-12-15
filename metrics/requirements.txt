@@ -1,0 +1,2 @@
+opentelemetry-sdk>=1.38,<2
+opentelemetry-exporter-otlp-proto-common>=1.38,<2
