@@ -1,10 +1,11 @@
 """Offline function tests. All records and LLM responses are synthetic."""
 
+import io
 import json
 import os
 import unittest
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -52,11 +53,14 @@ class WorkerTests(unittest.TestCase):
         before = deepcopy(self.ocr)
         summary = worker.handler(event, self.ctx)
         self.assertEqual(summary, {"source_id": 1, "result": "written", "written": 1,
-                                   "tokens": 1000, "documents": 2, "review_items": 0})
+                                   "tokens": 1000, "documents": 2, "analysis_status": "completed",
+                                   "reasoning_tokens": 0})
         request = self.request.call_args.args[0]
         self.assertEqual(request.get_header("Authorization"), "Bearer private-token")
         self.assertNotIn(b"private-token", request.data)
-        self.assertEqual(json.loads(request.data)["modelUri"], "gpt://folder/yandexgpt-5.1")
+        self.assertEqual(json.loads(request.data)["model"], "gpt://folder/deepseek-v4.1-flash")
+        self.assertEqual(json.loads(request.data)["reasoning_effort"], "none")
+        self.assertEqual(request.get_header("Openai-project"), "folder")
         self.assertEqual(self.ocr, before)
         self.update.assert_called_once()
         predicate, change = self.update.call_args.args
@@ -69,10 +73,15 @@ class WorkerTests(unittest.TestCase):
                                      "pages": {"$size": 3}})
         self.assertEqual(self.update.call_args.kwargs, {"upsert": False})
         self.assertEqual(set(change), {"$set", "$unset"})
-        self.assertEqual(set(change["$unset"]), {"analysis_claim", "analysis_event"})
+        self.assertEqual(set(change["$unset"]), {"analysis_claim", "analysis_event", "analysis_error"})
         self.assertEqual(list(change["$set"]), ["analysis"])
         analysis = change["$set"]["analysis"]
         self.assertEqual(analysis["documents"][1]["category"], "transactions")
+        self.assertEqual(json.loads(analysis["raw_response"]), sample_reply())
+        self.assertEqual(analysis["completion_status"], "stop")
+        self.assertEqual(analysis["status"], "completed")
+        self.assertEqual(analysis["model"], "deepseek-v4.1-flash")
+        self.assertNotIn("review_items", analysis)
         self.size.assert_called_once_with(before | {"analysis": analysis})
         self.db.ocr_results.find_one.return_value = before | change["$set"]
         self.assertEqual(worker.handler(event, self.ctx)["result"], "already_analyzed")
@@ -118,17 +127,15 @@ class WorkerTests(unittest.TestCase):
         self.update.assert_called_once()
         self.assertEqual(self.update.call_args.args[1], {"$unset": {"analysis_claim": ""}})
 
-    def test_oversize_and_invalid_analysis_never_written(self):
+    def test_oversize_analysis_never_written(self):
         self.size.return_value = worker.BSON_LIMIT + 1
         with self.assertRaisesRegex(ContractError, "analysis_too_large"):
             worker.run_one(self.db, 1, "write", self.ctx)
-        self.request.return_value = response({"untrusted": "private"})
-        with self.assertRaisesRegex(ContractError, "invalid_fields"):
-            worker.run_one(self.db, 1, "write", self.ctx)
-        self.assertEqual(self.update.call_count, 2)
-        for args in self.update.call_args_list:
-            self.assertEqual(args.args[1], {"$unset": {"analysis_claim": ""}})
-            self.assertIn("analysis_claim.id", args.args[0])
+        self.update.assert_called_once()
+        predicate, cleanup = self.update.call_args.args
+        self.assertEqual(cleanup, {"$unset": {"analysis_claim": ""},
+                                   "$set": {"analysis_error": "analysis_too_large"}})
+        self.assertIn("analysis_claim.id", predicate)
 
     def test_private_details_not_in_errors(self):
         self.db.ocr_results.find_one.side_effect = ValueError("private data")
@@ -169,10 +176,18 @@ class WorkerTests(unittest.TestCase):
         self.client.assert_not_called()
         self.request.assert_not_called()
 
-    def test_skip_archive_stale_and_duplicate_events_without_spending(self):
+    def test_queue_accepts_matching_event_for_first_source(self):
+        self.ocr.update(_id=1, analysis_event={"id": "e"*24})
         with patch("builtins.print"):
-            self.assertEqual(worker.handler(self.queue_event(1093), self.ctx)["result"], "archive_ignored")
-            self.db.ocr_results.find_one.assert_not_called()
+            result = worker.handler(self.queue_event(1), self.ctx)
+        self.assertEqual(result["result"], "written")
+        self.assertEqual(self.update.call_args.args[0]["_id"], 1)
+        self.request.assert_called_once()
+
+    def test_skip_stale_and_duplicate_events_without_spending(self):
+        with patch("builtins.print"):
+            self.ocr.update(_id=1)
+            self.assertEqual(worker.handler(self.queue_event(1), self.ctx)["result"], "obsolete_event")
             self.ocr.update(_id=1094, analysis_event={"id": "a"*24})
             self.assertEqual(worker.handler(self.queue_event(), self.ctx)["result"], "obsolete_event")
             self.ocr["analysis"] = {}
@@ -196,6 +211,91 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(write_filter["analysis_event.id"], "e"*24)
         self.assertNotIn("analysis_event", self.size.call_args.args[0])
 
+    def test_queue_records_contradictions_once_even_after_redelivery(self):
+        self.ocr["analysis_event"] = {"id": "e"*24}
+        event = self.queue_event(1)
+        answer = sample_reply()
+        answer["documents"][0]["to"] = 1  # Page 2 is missing.
+        answer["documents"][1]["table_pages"] = []  # Mixed but no tables listed.
+        answer["documents"][1]["title"] = "private-title"
+        self.request.return_value = response(answer)
+
+        with patch("builtins.print") as log:
+            result = worker.handler(event, self.ctx)
+            self.assertEqual(result["result"], "written")
+            self.assertEqual(result["written"], 1)
+            self.assertEqual(result["tokens"], 1000)
+            change = self.update.call_args.args[1]
+            self.assertEqual(set(change["$unset"]), {"analysis_claim", "analysis_event", "analysis_error"})
+            analysis = change["$set"]["analysis"]
+            self.assertEqual(json.loads(analysis["raw_response"]), answer)
+            self.assertEqual(result["documents"], 2)
+            self.assertEqual([(d["from"], d["to"]) for d in analysis["documents"]], [(1, 1), (3, 3)])
+            self.assertEqual(analysis["documents"][1]["table_pages"], [])
+            self.assertEqual(analysis["documents"][1]["content_type"], "mixed")
+            self.assertNotIn("review_items", analysis)
+            self.assertNotIn("review_items", result)
+            self.assertNotIn("review_codes", result)
+
+            saved = dict(self.ocr, analysis=analysis)
+            del saved["analysis_event"]
+            self.db.ocr_results.find_one.return_value = saved
+            self.assertEqual(worker.handler(event, self.ctx)["result"], "already_analyzed")
+        self.assertNotIn("private-title", str(log.call_args_list))
+        self.assertNotIn("raw_response", str(log.call_args_list))
+        self.request.assert_called_once()
+        self.update.assert_called_once()
+
+    def test_queue_keeps_unusable_model_text_exactly(self):
+        self.ocr["analysis_event"] = {"id": "e"*24}
+        event = self.queue_event(1)
+        final = "stop"
+        for text, status in (
+            (' \n{"documents": [{"title":"private', "length"),
+            (" \nprivate invalid JSON \t", final),
+            ('{ "untrusted" : "private" }\n', final),
+        ):
+            with self.subTest(text=text), patch("builtins.print") as log:
+                payload = json.loads(response({}, status).getvalue())
+                payload["choices"][0]["message"]["content"] = text
+                self.request.return_value = io.BytesIO(json.dumps(payload).encode())
+                self.request.reset_mock()
+                self.update.reset_mock()
+                result = worker.handler(event, self.ctx)
+                self.assertEqual(result["result"], "written")
+                self.assertEqual(result["written"], 1)
+                self.request.assert_called_once()
+                self.update.assert_called_once()
+                analysis = self.update.call_args.args[1]["$set"]["analysis"]
+                self.assertEqual(analysis["raw_response"], text)
+                self.assertEqual(analysis["completion_status"], status)
+                self.assertEqual(analysis["documents"], [])
+                self.assertEqual(result["documents"], 0)
+                self.assertEqual(result["analysis_status"], "failed")
+                self.assertEqual(analysis["status"], "failed")
+                self.assertNotIn("review_items", analysis)
+                self.assertNotIn("review_items", result)
+                self.assertNotIn("review_codes", result)
+                self.assertNotIn("private", str(log.call_args_list))
+                self.assertNotIn("private", json.dumps(result))
+
+    def test_failed_analysis_write_does_not_acknowledge_queue(self):
+        self.ocr["analysis_event"] = {"id": "e"*24}
+        answer = sample_reply()
+        answer["documents"][1]["table_pages"] = []
+        self.request.return_value = response(answer)
+        self.update.side_effect = [TimeoutError("private database data"), MagicMock()]
+        with patch("builtins.print") as log, self.assertRaises(RuntimeError) as failure:
+            worker.handler(self.queue_event(1), self.ctx)
+        self.assertNotIn("private", str(failure.exception))
+        self.assertNotIn("private", str(log.call_args_list))
+        self.request.assert_called_once()
+        write, release = self.update.call_args_list
+        self.assertIn("raw_response", write.args[1]["$set"]["analysis"])
+        self.assertEqual(release.args[0]["analysis_claim.id"], write.args[0]["analysis_claim.id"])
+        self.assertEqual(release.args[1], {"$unset": {"analysis_claim": ""},
+                                           "$set": {"analysis_error": "analysis_exception"}})
+
     def test_busy_or_unready_message_is_not_acknowledged(self):
         self.ocr.update(_id=1094, analysis_event={"id":"e"*24})
         self.db.ocr_results.find_one_and_update.return_value = None
@@ -218,4 +318,51 @@ class WorkerTests(unittest.TestCase):
         self.update.assert_called_once()
         owner = self.db.ocr_results.find_one_and_update.call_args.args[1]["$set"]["analysis_claim"]
         self.assertEqual(self.update.call_args.args[0], {"_id":1094, "analysis_claim.id":owner["id"]})
-        self.assertEqual(self.update.call_args.args[1], {"$unset":{"analysis_claim":""}})
+        self.assertEqual(self.update.call_args.args[1], {
+            "$unset": {"analysis_claim": ""}, "$set": {"analysis_error": "network_error_TimeoutError"}})
+
+    def test_check_distinguishes_saved_failure_from_pending_and_legacy_success(self):
+        now = datetime.now(timezone.utc)
+        for extra, expected in [
+            ({}, "pending"),
+            ({"analysis_event": {"id": "e"*24}}, "pending"),
+            ({"analysis_claim": {"until": now + timedelta(minutes=3)}}, "processing"),
+            ({"analysis_claim": {"until": (now + timedelta(minutes=2)).replace(tzinfo=None)},
+              "analysis_error": "http_503"}, "processing"),
+            ({"analysis_claim": {"until": now - timedelta(minutes=1)}}, "failed"),
+            ({"analysis_error": "network_error_TimeoutError"}, "failed"),
+            ({"analysis": {"completion_status": "ALTERNATIVE_STATUS_CONTENT_FILTER",
+                           "documents": [], "raw_response": "private"}}, "failed"),
+            ({"analysis": {"completion_status": "ALTERNATIVE_STATUS_FINAL",
+                           "documents": [{"from": 1, "to": 3}]}}, "completed"),
+            ({"analysis": {"completion_status": "length",
+                           "documents": [{"from": 1, "to": 1}]}}, "failed"),
+            ({"analysis": {"status": "failed", "documents": []}}, "failed"),
+            ({"analysis": None}, "failed"),
+        ]:
+            with self.subTest(extra=extra):
+                self.db.ocr_results.find_one.return_value = self.ocr | extra
+                summary = worker.handler({"source_id": 1}, None)
+                self.assertEqual(summary["analysis_status"], expected)
+                self.assertNotIn("private", str(summary))
+        self.request.assert_not_called()
+        self.update.assert_not_called()
+        self.db.ocr_results.find_one_and_update.assert_not_called()
+
+    def test_saved_refusal_is_not_billed_again(self):
+        self.ocr["analysis_event"] = {"id": "e"*24}
+        event = self.queue_event(1)
+        self.request.return_value = response({}, "content_filter", raw="private refusal")
+        with patch("builtins.print") as log:
+            first = worker.handler(event, self.ctx)
+            self.assertEqual(first["analysis_status"], "failed")
+            self.assertEqual(first["written"], 1)
+            saved = self.update.call_args.args[1]["$set"]["analysis"]
+            self.assertEqual(saved["raw_response"], "private refusal")
+            self.assertEqual(saved["completion_status"], "content_filter")
+            self.db.ocr_results.find_one.return_value = self.ocr | {"analysis": saved}
+            again = worker.handler(event, self.ctx)
+            self.assertEqual(again["result"], "already_analyzed")
+            self.assertEqual(again["analysis_status"], "failed")
+            self.assertNotIn("private refusal", str(log.call_args_list))
+        self.request.assert_called_once()

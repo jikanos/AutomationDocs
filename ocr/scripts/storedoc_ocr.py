@@ -1,6 +1,7 @@
 """Recognize original files from Object Storage and publish complete OCR results."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import os
 import re
@@ -17,6 +18,7 @@ from pymongo import MongoClient
 from pymongo.errors import DuplicateKeyError
 from pymongo.write_concern import WriteConcern
 
+from analysis_queue import queue_diagnostics, send_event
 from yandex_credentials import configured_credentials
 from yandex_ocr import MAX_FILE_SIZE, MAX_IMAGE_PIXELS, MAX_PAGES, VisionOCR
 
@@ -24,6 +26,8 @@ from yandex_ocr import MAX_FILE_SIZE, MAX_IMAGE_PIXELS, MAX_PAGES, VisionOCR
 FORMATS = {"application/pdf": "PDF", "image/jpeg": "JPEG", "image/png": "PNG"}
 BSON_LIMIT = 16 * 1024 * 1024
 MODEL = "page"
+BUILD = "ocr-ymq-v4"
+PUBLISH_BATCH = 5
 PROCESSING_TIMEOUT = timedelta(minutes=15)
 RETRY_DELAY = timedelta(hours=1)
 
@@ -136,8 +140,6 @@ def build_result(storage, vision, results, source):
         "page_count": page_count,
         "pages": pages,
     }
-    if len(BSON.encode(record)) > BSON_LIMIT:
-        raise ValueError("Результат не помещается в одну запись StoreDoc")
     return record, cached["_id"] if cached is not None else None
 
 
@@ -149,7 +151,7 @@ def defer_source(results, owner, delay):
     })
 
 
-def recognize_source(storage, vision, results, source, *, manual=False):
+def recognize_source(storage, vision, results, source, *, manual=False, enqueue=False):
     owner = claim_source(results, source, manual)
     if owner is None:
         return "skipped"
@@ -158,6 +160,11 @@ def recognize_source(storage, vision, results, source, *, manual=False):
         if record is None:
             defer_source(results, owner, timedelta(minutes=1))
             return "skipped"
+        if enqueue:
+            # One atomic replacement publishes the OCR and the intent to notify its consumer.
+            record["analysis_event"] = {"id": str(owner["claim_id"]), "pending": True}
+        if len(BSON.encode(record)) > BSON_LIMIT:
+            raise ValueError("Результат не помещается в одну запись StoreDoc")
         if results.replace_one(owner, record).matched_count != 1:
             raise RuntimeError("Источник уже перешёл другому обработчику")
     except Exception:
@@ -167,6 +174,39 @@ def recognize_source(storage, vision, results, source, *, manual=False):
         print(f"{source['_id']} reused OCR from {reused_from}", flush=True)
         return "reused"
     return "written"
+
+
+def publish_pending(results, summary, source_id=None, *, expected_event=None):
+    """Retry pending notifications without re-reading files or invoking Vision."""
+    query = {
+        "model": MODEL, "status": {"$exists": False}, "analysis_event.pending": True,
+        "analysis": {"$exists": False},
+    }
+    if source_id is not None:
+        query["_id"] = source_id
+    if expected_event is not None:
+        query["analysis_event.id"] = expected_event
+    # New events and the oldest failures go first. A bad item cannot block later records.
+    rows = results.find(query, {"analysis_event.id": 1}).sort(
+        [("analysis_event.last_failure", 1), ("_id", 1)]
+    ).limit(PUBLISH_BATCH)
+    for row in rows:
+        number = row["_id"]
+        event_id = row["analysis_event"]["id"]
+        match = {"_id": number, "analysis_event.id": event_id, "analysis_event.pending": True}
+        try:
+            send_event(number, event_id)
+        except Exception as exc:
+            summary["queue_failed"] = summary.get("queue_failed", 0) + 1
+            # Never log a server payload, signed headers or the contents of an exception.
+            http = re.fullmatch(r"YMQ SendMessage HTTP ([1-5][0-9]{2})", str(exc))
+            summary["queue_error"] = f"HTTP {http[1]}" if http else type(exc).__name__
+            print(f"{number} queue_failed ({summary['queue_error']})", flush=True)
+            results.update_one(match, {"$set": {"analysis_event.last_failure": datetime.now(timezone.utc)}})
+        else:
+            results.update_one(match, {"$unset": {"analysis_event.pending": "", "analysis_event.last_failure": ""}})
+            summary["queued"] = summary.get("queued", 0) + 1
+            print(f"{number} queued", flush=True)
 
 
 def positive_integer(value):
@@ -246,12 +286,8 @@ def select_sources(database, source_id, limit):
     ])
 
 
-def run(storage, source_id=None, limit=1):
-    credentials = configured_credentials()
-    if not credentials:
-        raise ValueError("Настройте учётные данные Yandex Vision OCR")
-    vision = VisionOCR(*credentials)
-    summary = {"written": 0, "skipped": 0, "failed": 0, "source_found": False}
+@contextmanager
+def storedoc_database():
     hosts = [host.strip() for host in os.environ["OCR_STOREDOC_HOSTS"].split(",")]
     if not all(re.fullmatch(r"[a-zA-Z0-9.-]+:27018", host) for host in hosts):
         raise ValueError("OCR_STOREDOC_HOSTS должен содержать имена хостов с портом 27018")
@@ -265,12 +301,68 @@ def run(storage, source_id=None, limit=1):
         tlsCAFile=os.environ.get("OCR_STOREDOC_CA_FILE", str(Path(__file__).with_name("RootCA.pem"))),
         serverSelectionTimeoutMS=10000,
     ) as client:
-        database = client.get_database(database_name, write_concern=WriteConcern("majority"))
+        yield client.get_database(database_name, write_concern=WriteConcern("majority"))
+
+
+def publish_analysis(database, source_id, summary, *, expected=None):
+    """Attach an event to one complete, unprocessed OCR result on explicit request."""
+    results = database.ocr_results
+    ocr = results.find_one(
+        {"_id": source_id, "model": MODEL, "status": {"$exists": False}},
+        {"source_sha256": 1, "recognized_at": 1, "page_count": 1, "analysis": 1,
+         "analysis_event": 1, "analysis_claim": 1},
+    )
+    if not ocr:
+        return "ocr_not_ready"
+    if "analysis" in ocr:
+        return "already_analyzed"
+    if "analysis_claim" in ocr:
+        return "analysis_claimed"
+    if "analysis_event" in ocr:
+        return "event_exists"
+    count = ocr.get("page_count")
+    digest = ocr.get("source_sha256")
+    if (type(count) is not int or count < 1 or not isinstance(ocr.get("recognized_at"), datetime)
+            or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+        return "ocr_not_ready"
+    if expected is not None and (digest, ocr["recognized_at"], count) != expected:
+        return "snapshot_changed"
+    if not database.sources.find_one({"_id": source_id, "file.sha256": digest}, {"_id": 1}):
+        return "source_mismatch"
+
+    # A timer or a simultaneous manual request must not replace an existing event.
+    snapshot = {
+        "_id": source_id, "source_sha256": digest, "recognized_at": ocr["recognized_at"],
+        "model": MODEL, "page_count": count, "pages": {"$size": count}, "status": {"$exists": False},
+        "analysis": {"$exists": False}, "analysis_claim": {"$exists": False},
+        "analysis_event": {"$exists": False},
+    }
+    event_id = str(ObjectId())
+    inserted = results.update_one(
+        snapshot, {"$set": {"analysis_event": {"id": event_id, "pending": True}}}, upsert=False,
+    )
+    if inserted.matched_count != 1:
+        return "incomplete_or_changed"
+    publish_pending(results, summary, source_id, expected_event=event_id)
+    if summary["queue_failed"]:
+        return "queue_failed"
+    return "queued" if summary["queued"] else "event_changed"
+
+
+def run(storage, source_id=None, limit=1):
+    credentials = configured_credentials()
+    if not credentials:
+        raise ValueError("Настройте учётные данные Yandex Vision OCR")
+    vision = VisionOCR(*credentials)
+    summary = {"written": 0, "skipped": 0, "failed": 0, "source_found": False}
+    with storedoc_database() as database:
         results = database.ocr_results
+        enqueue = bool(os.environ.get("OCR_ANALYZER_QUEUE_URL", "").strip())
         for source in select_sources(database, source_id, limit):
             summary["source_found"] = True
             try:
-                status = recognize_source(storage, vision, results, source, manual=source_id is not None)
+                status = recognize_source(storage, vision, results, source, manual=source_id is not None,
+                                          enqueue=enqueue)
             except Exception as error:
                 status = "failed"
                 summary["last_error"] = f"{source['_id']} failed at {failure_details(error)}"
@@ -284,6 +376,8 @@ def run(storage, source_id=None, limit=1):
             summary[status] += 1
             if summary["written"] + summary["failed"] >= limit:
                 break
+        if enqueue:
+            publish_pending(results, summary, source_id)
     return summary
 
 
@@ -293,10 +387,47 @@ def handler(event, context):
     if not isinstance(event, dict):
         raise ValueError("Ожидается JSON-объект или пустой запрос")
     source_id = event.get("source_id")
+    if event.get("mode") == "backfill_analysis":
+        from backfill_analysis import run_backfill
+
+        if set(event) - {"mode", "limit", "dry_run"}:
+            raise ValueError("unexpected_backfill_parameters")
+        dry_run, limit = event.get("dry_run", True), event.get("limit")
+        if type(dry_run) is not bool or ("limit" in event and (type(limit) is not int or limit < 1)):
+            raise ValueError("invalid_backfill_parameters")
+        if not dry_run:
+            if limit is None:
+                raise ValueError("backfill_requires_limit")
+            config = queue_diagnostics()
+            if not config["queue_configured"]:
+                return {"build": BUILD, **config, "stopped": "queue_not_configured", "queued": 0}
+        with storedoc_database() as database:
+            report = run_backfill(database, dry_run=dry_run, limit=limit, publisher=publish_analysis)
+        return {"build": BUILD, **report}
+    if "mode" in event:
+        if set(event) - {"mode", "source_id"}:
+            raise ValueError("unexpected_queue_parameters")
+        # A zero ID also prevents older handlers that ignore mode from starting a timer run.
+        if event["mode"] == "check_queue" and ("source_id" not in event or
+                (type(source_id) is int and source_id == 0)):
+            return {"build": BUILD, **queue_diagnostics()}
+        if (event["mode"] != "publish_analysis" or type(source_id) is not int
+                or not 0 < source_id < 2**63):
+            raise ValueError("invalid_queue_request")
+        summary = {"build": BUILD, "source_id": source_id, "queued": 0, "queue_failed": 0}
+        config = queue_diagnostics()
+        if not config["queue_configured"]:
+            return {**summary, **config, "result": "queue_not_configured"}
+        with storedoc_database() as database:
+            summary["result"] = publish_analysis(database, source_id, summary)
+        return summary
     if source_id is not None and (type(source_id) is not int or source_id < 1):
         raise ValueError("source_id должен быть положительным целым числом")
     storage = CloudStorage((getattr(context, "token", None) or {}).get("access_token"))
     summary = run(storage, source_id)
+    summary.update(build=BUILD, queue_enabled=bool(os.environ.get("OCR_ANALYZER_QUEUE_URL", "").strip()))
+    summary.setdefault("queued", 0)
+    summary.setdefault("queue_failed", 0)
     if summary["failed"] or (source_id is not None and not summary["source_found"]):
         raise RuntimeError(f"OCR invocation failed: {summary}")
     return summary

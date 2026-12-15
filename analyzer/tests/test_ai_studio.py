@@ -5,9 +5,9 @@ from copy import deepcopy
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
-from analyzer_core.ai_studio import ENDPOINT, analyze
+from analyzer_core.ai_studio import ENDPOINT, MODEL, analyze, make_body
 from analyzer_core.contract import ANALYSIS_SCHEMA, ContractError
-from pilot import SAMPLE, check_sample, main
+from pilot import SAMPLE, check_sample, estimated_rubles, main
 
 
 def sample_reply():
@@ -19,16 +19,17 @@ def sample_reply():
             {"from": 3, "to": 3, "type": "act", "title": "Акт оказанных услуг",
              "counterparty": None, "document_date": None, "content_type": "mixed", "table_pages": [3]},
         ],
-        "review_items": [],
     }
 
 
-def response(answer, status="ALTERNATIVE_STATUS_FINAL"):
+def response(answer, status="stop", *, raw=None):
     result = {
-        "alternatives": [{"status": status, "message": {"text": json.dumps(answer)}}],
-        "usage": {"inputTextTokens": "900", "completionTokens": "100", "totalTokens": "1000"},
+        "choices": [{"finish_reason": status, "message": {
+            "content": json.dumps(answer) if raw is None else raw, "reasoning_content": "private"}}],
+        "usage": {"prompt_tokens": 900, "completion_tokens": 100, "total_tokens": 1000,
+                  "completion_tokens_details": {"reasoning_tokens": 0}},
     }
-    return io.BytesIO(json.dumps({"result": result}).encode())
+    return io.BytesIO(json.dumps(result).encode())
 
 
 @patch("analyzer_core.ai_studio.urlopen")
@@ -51,9 +52,24 @@ class PilotTests(unittest.TestCase):
         self.assertNotIn(b"dummy-key", request.data)
         self.assertNotIn(b"not for transmission", request.data)
         body = json.loads(request.data)
-        self.assertEqual(body["modelUri"], "gpt://folder/yandexgpt-5.1")
-        self.assertEqual(body["jsonSchema"]["schema"], ANALYSIS_SCHEMA)
-        self.assertEqual(json.loads(body["messages"][1]["text"]),
+        self.assertEqual(ENDPOINT, "https://ai.api.cloud.yandex.net/v1/chat/completions")
+        self.assertEqual(headers["openai-project"], "folder")
+        self.assertEqual(body["model"], "gpt://folder/deepseek-v4.1-flash")
+        self.assertEqual(body["reasoning_effort"], "none")
+        self.assertFalse(body["stream"])
+        self.assertEqual(body["temperature"], 0)
+        self.assertEqual(body["response_format"]["type"], "json_schema")
+        self.assertEqual(body["response_format"]["json_schema"]["schema"], ANALYSIS_SCHEMA)
+        self.assertNotIn("modelUri", body)
+        self.assertNotIn("completionOptions", body)
+        self.assertNotIn("review_items", json.dumps(body))
+        self.assertNotIn("review_items", result)
+        self.assertEqual(result["raw_response"], json.dumps(sample_reply()))
+        self.assertEqual(result["completion_status"], "stop")
+        self.assertEqual(result["model"], MODEL)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(usage["reasoningTokens"], 0)
+        self.assertEqual(json.loads(body["messages"][1]["content"]),
                          [{"page": i, "text": p["fullText"]} for i, p in enumerate(SAMPLE["pages"], 1)])
         self.assertEqual(usage["totalTokens"], 1000)
         self.assertEqual(check_sample(result), [])
@@ -77,14 +93,61 @@ class PilotTests(unittest.TestCase):
                 analyze(SAMPLE | delta, "folder", "dummy-key")
         send.assert_not_called()
 
-    def test_reject_bad_answers(self, send):
-        gap = sample_reply()
-        gap["documents"][0]["to"] = 1
+    def test_truncated_text_and_unknown_usage_do_not_erase_the_reply(self, send):
+        for raw in ('  {"documents": [ ', "", "not json", "[]", "null", '{"documents": []}'):
+            with self.subTest(raw=raw):
+                reply = {"choices": [{"message": {"content": raw}, "finish_reason": "length"}]}
+                send.return_value = io.BytesIO(json.dumps(reply).encode())
+                result, usage = analyze(SAMPLE, "folder", "dummy-key")
+                self.assertEqual(result, {"raw_response": raw, "completion_status": "length",
+                                          "model": MODEL, "status": "failed", "documents": []})
+                self.assertIsNone(usage["totalTokens"])
+
+    def test_refusals_and_truncation_are_saved_without_reasoning(self, send):
+        for reason, message, raw in (
+            ("content_filter", {"content": None}, ""),
+            ("stop", {"content": None, "refusal": "declined"}, "declined"),
+            ("length", {"content": None, "reasoning_content": "secret"}, ""),
+            ("stop", {"content": '{"documents":[]}'}, '{"documents":[]}'),
+            ("stop", {"content": "not json"}, "not json"),
+        ):
+            with self.subTest(reason=reason):
+                reply = {"choices": [{"message": message, "finish_reason": reason}]}
+                send.return_value = io.BytesIO(json.dumps(reply).encode())
+                result, _ = analyze(SAMPLE, "folder", "dummy-key")
+                self.assertEqual(result["raw_response"], raw)
+                self.assertEqual(result["completion_status"], reason)
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(result["documents"], [])
+                self.assertNotIn("secret", str(result))
+
+    def test_partial_documents_are_preserved_but_marked_failed(self, send):
+        send.return_value = response(sample_reply(), "length")
+        result, _ = analyze(SAMPLE, "folder", "dummy-key")
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(len(result["documents"]), 2)
+
+    def test_usage_with_cached_prompt_and_without_total(self, send):
+        reply = json.loads(response(sample_reply()).getvalue())
+        reply["usage"] = {"prompt_tokens": 1000, "completion_tokens": 100,
+                          "prompt_tokens_details": {"cached_tokens": 400}}
+        send.return_value = io.BytesIO(json.dumps(reply).encode())
+        _, usage = analyze(SAMPLE, "folder", "dummy-key")
+        self.assertEqual(usage["totalTokens"], 1100)
+        self.assertEqual(usage["cachedTokens"], 400)
+        self.assertEqual(float(estimated_rubles(usage)), 0.26)
+        self.assertIsNone(usage["reasoningTokens"])
+
+    def test_response_budget(self, send):
+        for count, limit in [(1, 1024), (2, 1536), (4, 2048), (8, 3072), (100, 8192)]:
+            self.assertEqual(make_body("folder", [{}] * count)["max_tokens"], limit)
+        send.assert_not_called()
+
+    def test_no_message_is_still_a_failure(self, send):
         for reply, code in [
-            (response(gap), "invalid_range"),
-            (response(sample_reply(), "ALTERNATIVE_STATUS_TRUNCATED_FINAL"), "incomplete_completion"),
             (io.BytesIO(b"no json"), "invalid_api_response"),
             (io.BytesIO(b'{"result":{}}'), "invalid_completion"),
+            (io.BytesIO(b'{"choices":[{"message":{"content":null},"finish_reason":"stop"}]}'), "invalid_completion"),
         ]:
             send.return_value = reply
             with self.subTest(code=code), self.assertRaisesRegex(ContractError, code):
@@ -123,5 +186,5 @@ class PilotTests(unittest.TestCase):
             send.side_effect = None
             send.return_value = response(sample_reply())
             self.assertEqual(main(), 0)
-            self.assertIn("0.80", out.getvalue())
+            self.assertIn("0.32", out.getvalue())
             self.assertNotIn("dummy-key", out.getvalue())

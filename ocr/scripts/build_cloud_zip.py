@@ -16,7 +16,8 @@ def main():
         if not line.startswith("boto3")
     ]
     with ZipFile(args.archive, "x", ZIP_DEFLATED) as archive:
-        for name in ("storedoc_ocr.py", "yandex_ocr.py", "yandex_credentials.py"):
+        for name in ("storedoc_ocr.py", "yandex_ocr.py", "yandex_credentials.py", "analysis_queue.py",
+                     "backfill_analysis.py"):
             archive.write(scripts / name, name)
         archive.write(root / "receiver" / "RootCA.pem", "RootCA.pem")
         archive.writestr("requirements.txt", "\n".join(requirements) + "\n")

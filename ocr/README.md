@@ -8,7 +8,8 @@
 | Проверить статус, поля результата и связь с источником | [Схема OCR](DATABASE.md) |
 | Изменить выборку, проверку файла или повторное использование OCR | [Обработчик](scripts/storedoc_ocr.py) |
 | Проверить вызовы Vision OCR | [Клиент Vision](scripts/yandex_ocr.py) |
+| Отправить готовые результаты на анализ | [Пакетная отправка](STOREDOC.md#отправка-готового-ocr-на-анализ) · [Скрипт](scripts/backfill_analysis.py) |
 | Собрать ZIP | [Скрипт сборки](scripts/build_cloud_zip.py) |
 | Проверить поведение без платных вызовов | [Тесты](tests/) |
 
-[Процесс обработки](../README.md) · [Источники и оригиналы](../receiver/DATABASE.md) · [Проект разделения на документы](../documents/SEGMENTER.md)
+[Процесс обработки](../README.md) · [Источники и оригиналы](../receiver/DATABASE.md) · [Проект Document Analyzer](../documents/SEGMENTER.md)

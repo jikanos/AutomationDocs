@@ -7,11 +7,10 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from analyzer_core.ai_studio import analyze, prepare_pages
+from analyzer_core.ai_studio import analyze, prepare_pages, result_status
 from analyzer_core.contract import ContractError
 
 BSON_LIMIT = 16 * 1024 * 1024
-FIRST_AUTOMATIC_SOURCE = 1094
 CLAIM_DURATION = timedelta(minutes=4)
 YMQ_EVENT = "yandex.cloud.events.messagequeue.QueueMessage"
 
@@ -79,16 +78,31 @@ def parse_message(event):
     return source_id, event_id
 
 
+def analysis_state(ocr):
+    """Report the current state without changing saved results or renewing a lease."""
+    if "analysis" in ocr:
+        return result_status(ocr["analysis"])
+    if "analysis_claim" in ocr:
+        claim = ocr["analysis_claim"]
+        until = claim.get("until") if isinstance(claim, dict) else None
+        # MongoClient returns naive UTC by default.
+        if isinstance(until, datetime):
+            if until.tzinfo is None:
+                until = until.replace(tzinfo=timezone.utc)
+            if until > datetime.now(timezone.utc):
+                return "processing"
+        return "failed"
+    return "failed" if "analysis_error" in ocr else "pending"
+
+
 def run_one(db, source_id, mode, context, *, event_id=None):
     """Check first, then optionally issue one paid call and one conditional update."""
     summary = {"source_id": source_id, "written": 0}
-    if event_id is not None and source_id < FIRST_AUTOMATIC_SOURCE:
-        return {**summary, "result": "archive_ignored"}
     ocr = db.ocr_results.find_one({"_id": source_id})
     if not ocr or "status" in ocr or ocr.get("model") != "page":
         return {**summary, "result": "ocr_not_ready"}
     if "analysis" in ocr:
-        return {**summary, "result": "already_analyzed"}
+        return {**summary, "result": "already_analyzed", "analysis_status": analysis_state(ocr)}
     if event_id is not None and (ocr.get("analysis_event") or {}).get("id") != event_id:
         return {**summary, "result": "obsolete_event"}
     digest = ocr.get("source_sha256")
@@ -102,7 +116,7 @@ def run_one(db, source_id, mode, context, *, event_id=None):
 
     pages = prepare_pages(ocr)
     if mode == "check":
-        return {**summary, "result": "ready", "pages": len(pages),
+        return {**summary, "result": "ready", "analysis_status": analysis_state(ocr), "pages": len(pages),
                 "characters": sum(len(p["text"]) for p in pages)}
     if mode != "write":
         raise ContractError("invalid_mode")
@@ -128,30 +142,43 @@ def run_one(db, source_id, mode, context, *, event_id=None):
         return {**summary, "result": "busy_or_changed"}
 
     owner = {"_id": source_id, "analysis_claim.id": claim["id"]}
+    error_code = None
     try:
         analysis, usage = analyze(ocr, folder, iam_token=token)
-        summary.update(tokens=usage["totalTokens"], documents=len(analysis["documents"]),
-                       review_items=len(analysis["review_items"]))
+        summary.update(tokens=usage["totalTokens"], documents=len(analysis["documents"]))
         final = {**ocr, "analysis": analysis}
         final.pop("analysis_claim", None)
         final.pop("analysis_event", None)
+        final.pop("analysis_error", None)
         if _bson_size(final) > BSON_LIMIT:
             raise ContractError("analysis_too_large")
         if not db.sources.find_one(source, {"_id": 1}):
             return {**summary, "result": "source_changed"}
         updated = db.ocr_results.update_one(
             {**snapshot, **owner},
-            {"$set": {"analysis": analysis}, "$unset": {"analysis_claim": "", "analysis_event": ""}},
+            {"$set": {"analysis": analysis},
+             "$unset": {"analysis_claim": "", "analysis_event": "", "analysis_error": ""}},
             upsert=False,
         )
         if updated.matched_count != 1:
             return {**summary, "result": "snapshot_changed"}
-        summary.update(written=1, result="written")
+        summary.update(written=1, result="written", analysis_status=analysis["status"],
+                       reasoning_tokens=usage["reasoningTokens"])
         return summary
+    except ContractError as exc:
+        # Our contract codes never contain OCR, model output, credentials or URLs.
+        error_code = exc.code
+        raise
+    except Exception:
+        error_code = "analysis_exception"
+        raise
     finally:
         if not summary["written"]:
             # The guard also protects another worker after an ambiguous write timeout.
-            db.ocr_results.update_one(owner, {"$unset": {"analysis_claim": ""}}, upsert=False)
+            cleanup = {"$unset": {"analysis_claim": ""}}
+            if error_code:
+                cleanup["$set"] = {"analysis_error": error_code}
+            db.ocr_results.update_one(owner, cleanup, upsert=False)
 
 
 def handler(event, context):
@@ -167,7 +194,7 @@ def handler(event, context):
                              event_id=event_id)
         if event_id is not None:
             # Successful returns acknowledge YMQ messages. Retry unexpected states via the queue.
-            if result["result"] not in ("written", "already_analyzed", "archive_ignored", "obsolete_event"):
+            if result["result"] not in ("written", "already_analyzed", "obsolete_event"):
                 raise ContractError(result["result"])
             print(json.dumps(result), flush=True)
         return result

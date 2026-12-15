@@ -1,14 +1,13 @@
 """Read one source with the local StoreDocReader and run a single optional paid test."""
 
 import argparse
-from decimal import Decimal
 import json
 import re
 import sys
 
 from analyzer_core.ai_studio import analyze, prepare_pages
 from analyzer_core.contract import ContractError
-from pilot import RUB_PER_THOUSAND
+from pilot import estimated_rubles
 
 
 def read_source(db, source_id):
@@ -37,18 +36,15 @@ def run(db, source_id, folder_id, key):
     if not key:
         print("Read-only check. No model request.")
         return
-    print("Sending one request to YandexGPT...")
+    print("Sending one request to DeepSeek V4.1 Flash...")
     analysis, usage = analyze(ocr, folder_id, key)
-    cost = Decimal(usage["totalTokens"]) * RUB_PER_THOUSAND / 1000
-    print(f"Input {usage['inputTextTokens']} / output {usage['completionTokens']} / approx. {cost:.2f} RUB")
+    cost = estimated_rubles(usage)
+    if cost is not None:
+        print(f"Input {usage['inputTextTokens']} / output {usage['completionTokens']} / approx. {cost:.2f} RUB")
     # Keep text fields in the user's terminal. stdout is a non-textual summary for the operator.
     if sys.stderr.isatty():
         print(json.dumps(analysis, ensure_ascii=False, indent=2), file=sys.stderr)
-    for d in analysis["documents"]:
-        summary = {k: d[k] for k in ("from", "to", "type", "category", "content_type", "table_pages")}
-        summary.update(has_date=d["document_date"] is not None, has_counterparty=d["counterparty"] is not None)
-        print(json.dumps(summary))
-    print("Review pages", [r["pages"] for r in analysis["review_items"]])
+    print("Documents", len(analysis["documents"]))
     print("Analysis complete. StoreDoc unchanged.")
 
 

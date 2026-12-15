@@ -51,7 +51,7 @@ class SourceTest(unittest.TestCase):
         doc = {"from": 1, "to": 3, "category": "contracts", "type": "contract",
                "content_type": "text", "table_pages": [], "title": "private",
                "counterparty": "private", "document_date": None}
-        analyze.return_value = ({"documents": [doc], "review_items": [{"pages":[2], "reason":"private"}]},
+        analyze.return_value = ({"documents": [doc], "raw_response": "private text"},
                                 {"inputTextTokens": 10, "completionTokens": 20, "totalTokens": 30})
         with (redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as console,
               patch.object(console, "isatty", return_value=True)):
@@ -66,4 +66,4 @@ class SourceTest(unittest.TestCase):
             run(self.db, 1, "folder", "dummy")
         self.assertNotIn("private", out.getvalue())
         self.assertEqual(log.getvalue(), "")
-        self.assertIn("Review pages [[2]]", out.getvalue())
+        self.assertIn("Documents 1", out.getvalue())

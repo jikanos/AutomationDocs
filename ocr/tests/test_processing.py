@@ -82,6 +82,20 @@ class ProcessingTests(unittest.TestCase):
         self.assertEqual(self.process(manual=True), "written")
         self.assertEqual(self.results.find_one()["model"], "page")
 
+    def test_confirmed_damaged_duplicate_is_never_retried(self):
+        duplicate = {
+            "_id": 8, "source_sha256": "abc", "status": "damaged_duplicate",
+            "duplicate_of": 7, "duplicate_of_sha256": "def",
+            "reason": "truncated_pdf", "missing_bytes": 100,
+        }
+        self.results.insert_one(duplicate.copy())
+        for manual in (False, True):
+            with self.subTest(manual=manual):
+                self.assertEqual(self.process(manual=manual), "skipped")
+                self.assertEqual(self.results.find_one({"_id": 8}), duplicate)
+        ocr.read_original.assert_not_called()
+        self.vision.recognize.assert_not_called()
+
     def test_hash_conflict_is_never_overwritten(self):
         previous = {"_id": 8, "source_sha256": "other", "model": "page"}
         self.results.insert_one(previous)

@@ -21,7 +21,7 @@ class FilenameTests(unittest.TestCase):
         self.doc = {"from": 1, "to": 2, "title": "Акт № 17/26", "type": "act",
                     "counterparty": "ООО  Ромашка", "content_type": "text",
                     "table_pages": [], "document_date": "2026-12-14"}
-        self.answer = {"documents": [self.doc], "review_items": []}
+        self.answer = {"documents": [self.doc]}
 
     def test_category_map(self):
         kinds = [t for group in CATEGORIES.values() for t in group["types"]]
@@ -49,7 +49,6 @@ class FilenameTests(unittest.TestCase):
         self.assertEqual(result["filename"], "Счёт на оплату — S7-P1-2 — Без даты.pdf")
         for value in ("other", None):
             self.doc["type"] = value
-            self.answer["review_items"] = [{"pages": [1], "reason": "Проверить вид"}]
             result = build_analysis(7, self.answer, self.pages)["documents"][0]
             self.assertIs(result["category"], value)
             self.assertEqual(result["filename"], "Документ — S7-P1-2 — Без даты.pdf")
@@ -59,8 +58,13 @@ class FilenameTests(unittest.TestCase):
                        {"title": "   "}, {"counterparty": 5}, {"counterparty": " "},
                        {"document_date": "2026-02-29"},
                        {"document_date": "14.12.2026"}, {"document_date": 0}):
-            with self.subTest(change=change), self.assertRaises(ContractError):
-                build_analysis(7, {"documents": [self.doc | change], "review_items": []}, self.pages)
+            with self.subTest(change=change):
+                doc = build_analysis(7, {"documents": [self.doc | change]}, self.pages)["documents"][0]
+                self.assertEqual(doc["category"], "transactions")
+                self.assertNotEqual(doc["filename"], "other.pdf")
+                if "document_date" in change:
+                    self.assertEqual(doc["document_date"], change["document_date"])
+                    self.assertIsNone(doc["filename"])
         with self.assertRaises(ContractError):
             build_analysis(True, self.answer, self.pages)
 

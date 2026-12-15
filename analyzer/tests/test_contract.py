@@ -2,7 +2,7 @@ import unittest
 from copy import deepcopy
 
 from analyzer_core.contract import (
-    ANALYSIS_SCHEMA, DOCUMENT_TYPES, ContractError, extract_pages, validate_analysis,
+    ANALYSIS_SCHEMA, DOCUMENT_TYPES, ContractError, extract_pages, build_analysis,
 )
 
 
@@ -38,76 +38,52 @@ class ContractTests(unittest.TestCase):
         self.pages = extract_pages([{"fullText": text} for text in ("Договор", "Подписи", "Акт")])
         self.contract = {"title": "Договор", "counterparty": None, "document_date": None, "from": 1, "to": 2, "type": "contract", "content_type": "text", "table_pages": []}
         self.act = {"title": "Акт", "counterparty": None, "document_date": None, "from": 3, "to": 3, "type": "act", "content_type": "mixed", "table_pages": [3]}
-        self.answer = {"documents": [self.contract, self.act], "review_items": []}
+        self.answer = {"documents": [self.contract, self.act]}
 
-    def test_example_does_not_change(self):
-        before = deepcopy(self.answer)
-        self.assertIsNone(validate_analysis(self.answer, self.pages))
-        self.assertEqual(self.answer, before)
-
-    def test_schema(self):
+    def test_only_documents_in_output_schema(self):
         fields = ANALYSIS_SCHEMA["properties"]
+        self.assertEqual(list(fields), ["documents"])
         document = fields["documents"]["items"]
-        for schema in (ANALYSIS_SCHEMA, document, fields["review_items"]["items"]):
+        for schema in (ANALYSIS_SCHEMA, document):
             self.assertFalse(schema["additionalProperties"])
             self.assertEqual(set(schema["required"]), set(schema["properties"]))
         self.assertEqual(document["properties"]["type"]["enum"], [*DOCUMENT_TYPES, None])
 
-    def test_ranges(self):
-        for first, last in ((0, 2), (2, 2), (1, 0), (1, 1), (1, 3), (1, 4), (True, 2), (1, 2.0)):
+    def test_model_ranges_preserved_without_rejecting_other_documents(self):
+        for first, last in ((0, 2), (2, 2), (1, 0), (1, 1), (1, 3), (1, 4), (1, 2.0)):
             self.contract.update({"from": first, "to": last})
-            with self.subTest(first=first, last=last), self.assertRaises(ContractError):
-                validate_analysis(self.answer, self.pages)
-        with self.assertRaises(ContractError):
-            validate_analysis({"documents": [self.contract | {"to": 2}], "review_items": []}, self.pages)
+            before = deepcopy(self.answer)
+            with self.subTest(first=first, last=last):
+                doc, act = build_analysis(1, self.answer, self.pages)["documents"]
+                self.assertEqual((doc["from"], doc["to"]), (first, last))
+                self.assertIsNotNone(act["filename"])
+                self.assertEqual(self.answer, before)
 
-    def test_table_page_numbers_are_original_and_ordered(self):
-        for nums in ([], [1], [2], [4], [3, 3], [3.0], ["3"], None):
+    def test_no_autocorrection_or_reviews_for_tables(self):
+        for nums in ([], [1], [4], [3, 3], [3.0], ["3"], None, [3, 2]):
             self.act["table_pages"] = nums
-            with self.subTest(nums=nums), self.assertRaises(ContractError):
-                validate_analysis(self.answer, self.pages)
-        self.act["table_pages"] = [3]
-        self.contract["content_type"] = "table"
-        for nums in ([], [True], [2, 1], [1, 1]):
-            self.contract["table_pages"] = nums
-            with self.subTest(nums=nums), self.assertRaises(ContractError):
-                validate_analysis(self.answer, self.pages)
-        self.contract["table_pages"] = [1, 2]
-        validate_analysis(self.answer, self.pages)
-        self.contract["content_type"] = "text"
-        with self.assertRaises(ContractError):
-            validate_analysis(self.answer, self.pages)
+            result = build_analysis(1, self.answer, self.pages)
+            self.assertEqual(set(result), {"documents"})
+            self.assertEqual(result["documents"][1]["table_pages"], nums)
+            self.assertEqual(result["documents"][1]["content_type"], "mixed")
 
-    def test_review_must_address_blank_pages_and_unknown_types(self):
-        self.pages[1]["text"] = " \n"
+    def test_blank_page_and_unknown_type_do_not_require_reviews(self):
+        self.pages[1]["text"] = " "
         self.act["type"] = None
-        for numbers in ([1], [2], [3]):
-            self.answer["review_items"] = [{"pages": numbers, "reason": "Проверить"}]
-            with self.subTest(numbers=numbers), self.assertRaises(ContractError):
-                validate_analysis(self.answer, self.pages)
-        self.answer["review_items"] = [{"pages": [2, 3], "reason": "Пустая страница и неизвестный тип"}]
-        validate_analysis(self.answer, self.pages)
+        result = build_analysis(1, self.answer, self.pages)
+        self.assertEqual(len(result["documents"]), 2)
+        self.assertIsNone(result["documents"][1]["category"])
+        self.assertNotIn("review_items", result)
 
-    def test_invalid_review_items(self):
-        for numbers, reason in (([], "x"), ([0], "x"), ([4], "x"), ([True], "x"),
-                                ([1], "   "), ([1], None), ("1", "x")):
-            self.answer["review_items"] = [{"pages": numbers, "reason": reason}]
-            with self.subTest(numbers=numbers, reason=reason), self.assertRaises(ContractError):
-                validate_analysis(self.answer, self.pages)
-
-    def test_strict_fields_and_safe_errors(self):
-        extra = {"sensitive": "private"}
-        for value in (None, [], self.answer | extra, {"documents": []},
-                      self.answer | {"documents": None}, self.answer | {"review_items": 0},
-                      self.answer | {"review_items": [{"pages": [1], "reason": "x", **extra}]},
-                      *[self.answer | {"documents": [self.contract | change, self.act]}
-                        for change in (extra, {"type": "private"}, {"content_type": None})]):
-            with self.subTest(answer=value), self.assertRaises(ContractError) as error:
-                validate_analysis(value, self.pages)
-            self.assertEqual(str(error.exception), error.exception.code)
-            self.assertNotIn("sensitive", str(error.exception))
-            self.assertNotIn("private", str(error.exception))
-
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_partial_structure_does_not_inject_untrusted_fields(self):
+        for answer in (None, "x", [], {"documents": None}, {"documents": [42]}):
+            self.assertEqual(build_analysis(1, answer, self.pages), {"documents": []})
+        broken = {"type": {}, "title": [], "from": 2**64, "to": -1, "table_pages": [{"$op": 1}]}
+        answer = {"documents": [broken, None, self.act], "review_items": [{"reason": "x"}]}
+        result = build_analysis(1, answer, self.pages)
+        self.assertEqual(set(result), {"documents"})
+        first, second = result["documents"]
+        self.assertIsNone(first["filename"])
+        self.assertIsNone(first["from"])
+        self.assertNotIn("$op", str(result))
+        self.assertEqual(second["type"], "act")

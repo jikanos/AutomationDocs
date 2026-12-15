@@ -26,8 +26,16 @@ SAMPLE = {
     ],
 }
 
-# YandexGPT Pro 5.1 synchronous list price in RUB per 1000 input or output tokens.
-RUB_PER_THOUSAND = Decimal("0.80")
+def estimated_rubles(usage):
+    """AI Studio rates per 1,000 tokens. Cached input is part of the prompt."""
+    prompt, output = usage.get("inputTextTokens"), usage.get("completionTokens")
+    if prompt is None or output is None:
+        return None
+    cached = usage.get("cachedTokens") or 0
+    if not 0 <= cached <= prompt:
+        cached = 0
+    return ((prompt - cached) * Decimal("0.30") + cached * Decimal("0.075")
+            + output * Decimal("0.50")) / 1000
 
 
 def check_sample(analysis):
@@ -86,9 +94,10 @@ def main():
     except ContractError as exc:
         print(f"Проверка не прошла ({exc.code}).")
         return 1
-    cost = Decimal(usage["totalTokens"]) * RUB_PER_THOUSAND / 1000
-    print(f"Токены на входе {usage['inputTextTokens']}, на выходе {usage['completionTokens']}. "
-          f"Оценка стоимости {cost:.2f} руб.")
+    cost = estimated_rubles(usage)
+    if cost is not None:
+        print(f"Токены на входе {usage['inputTextTokens']}, на выходе {usage['completionTokens']}. "
+              f"Оценка стоимости {cost:.2f} руб.")
     print(json.dumps(analysis, ensure_ascii=False, indent=2))
     differences = check_sample(analysis)
     if differences:
