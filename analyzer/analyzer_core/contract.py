@@ -101,11 +101,13 @@ def _document(source_id, item, page_count):
     party = doc["counterparty"] if isinstance(doc["counterparty"], str) else ""
     title = " ".join(title.split()) or fallback
     party = " ".join(party.split()) or None
+    # Keep model fields intact, but never copy names or ID numbers from them into personal filenames.
+    file_title, file_party = (fallback, None) if category == "personal_documents" else (title, party)
     filename = None
     try:
         if type(doc["to"]) is int and doc["to"] <= page_count:
-            filename = pdf_filename(source_id, doc["from"], doc["to"], title,
-                                    doc["document_date"], counterparty=party)
+            filename = pdf_filename(source_id, doc["from"], doc["to"], file_title,
+                                    doc["document_date"], counterparty=file_party)
     except ValueError:
         # A bad date or page range only prevents deriving a filename.
         pass

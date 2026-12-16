@@ -82,7 +82,13 @@
       "graduate_list": "Список выпускников",
       "student_card": "Учебная карточка",
       "assessment_sheet": "Аттестационная или зачётная ведомость",
-      "training_certificate": "Документ об обучении"
+      "training_certificate": "Документ об обучении",
+      "safety_briefing_log": "Журнал инструктажей",
+      "attendance_log": "Журнал учёта занятий и посещаемости",
+      "exam_admission_sheet": "Лист допуска к экзамену",
+      "certificate_issuance_sheet": "Ведомость выдачи свидетельств",
+      "certificate_register": "Журнал регистрации свидетельств",
+      "group_cover_sheet": "Титульный лист учебной группы"
     }
   },
   "correspondence": {
@@ -113,6 +119,30 @@
       "edo_protocol": "Протокол обмена ЭДО",
       "edo_confirmation": "Подтверждение оператора ЭДО",
       "signature_extract": "Данные сертификата подписи"
+    }
+  },
+  "personal_documents": {
+    "label": "Персональные документы",
+    "types": {
+      "passport": "Паспорт",
+      "snils": "СНИЛС",
+      "identity_card": "Удостоверение личности"
+    }
+  },
+  "travel": {
+    "label": "Командировки и поездки",
+    "types": {
+      "boarding_pass": "Посадочный талон",
+      "itinerary_receipt": "Маршрутная квитанция",
+      "emd_receipt": "Квитанция дополнительных услуг (EMD)"
+    }
+  },
+  "service_materials": {
+    "label": "Служебные материалы",
+    "types": {
+      "signature_image": "Изображение подписи",
+      "logo": "Логотип",
+      "technical_attachment": "Техническое вложение"
     }
   }
 }

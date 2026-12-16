@@ -6,7 +6,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 from analyzer_core.ai_studio import ENDPOINT, MODEL, analyze, make_body
-from analyzer_core.contract import ANALYSIS_SCHEMA, ContractError
+from analyzer_core.contract import ANALYSIS_SCHEMA, CATEGORIES, ContractError
 from pilot import SAMPLE, check_sample, estimated_rubles, main
 
 
@@ -30,6 +30,21 @@ def response(answer, status="stop", *, raw=None):
                   "completion_tokens_details": {"reasoning_tokens": 0}},
     }
     return io.BytesIO(json.dumps(result).encode())
+
+
+class CatalogTests(unittest.TestCase):
+    def test_every_catalog_type_is_in_the_prompt_and_schema(self):
+        body = make_body("test", [{"page": 1, "text": "Тест"}])
+        instructions = body["messages"][0]["content"].splitlines()
+        schema = body["response_format"]["json_schema"]["schema"]
+        allowed = schema["properties"]["documents"]["items"]["properties"]["type"]["enum"]
+        for category in CATEGORIES.values():
+            for code, label in category["types"].items():
+                with self.subTest(code=code):
+                    self.assertIn(f"{code} — {label}", instructions)
+                    self.assertEqual(allowed.count(code), 1)
+        self.assertIn(None, allowed)
+        self.assertIn("other", allowed)
 
 
 @patch("analyzer_core.ai_studio.urlopen")

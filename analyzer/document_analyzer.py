@@ -1,4 +1,4 @@
-"""Analyze a source from YMQ or manually retry an explicit list of failed analyses."""
+"""Analyze queued OCR results and recover failed or unanswered requests manually."""
 
 import json
 import os
@@ -6,6 +6,7 @@ import re
 import secrets
 import time
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from pathlib import Path
 
 from analyzer_core.ai_studio import analyze, prepare_pages, result_status
@@ -16,6 +17,11 @@ CLAIM_DURATION = timedelta(minutes=4)
 # Reserve time for one final 90-second generation and StoreDoc I/O in a 3-minute invocation.
 RETRY_START_WINDOW = 65
 MAX_RETRY_SOURCES = 20
+MAX_PENDING_SOURCES = 50
+# Let normal queue deliveries and retries finish before allowing manual recovery.
+PENDING_MIN_AGE = timedelta(hours=1)
+TEXT_FIELDS = ("pages.fullText", "pages.full_text", "pages.blocks.lines.text",
+               "pages.blocks.lines.words.text")
 YMQ_EVENT = "yandex.cloud.events.messagequeue.QueueMessage"
 
 
@@ -54,17 +60,46 @@ def parse_event(event):
 
 
 def parse_retry(event):
-    """Only explicit manual batches may replace a previously saved answer."""
-    if set(event) != {"mode", "retry_id", "source_ids"}:
+    """Only explicit manual batches may call the model."""
+    pending = event["mode"] == "retry_pending"
+    dry_run = pending and event.get("dry_run", True)
+    allowed = {"mode", "retry_id", "source_ids"}
+    if pending:
+        allowed.add("dry_run")
+    if type(dry_run) is not bool or set(event) - allowed:
         raise ContractError("invalid_retry_event")
-    retry_id, ids = event["retry_id"], event["source_ids"]
-    if not isinstance(retry_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", retry_id):
+    if not dry_run and set(event) != allowed:
+        raise ContractError("invalid_retry_event")
+    retry_id, ids = event.get("retry_id"), event.get("source_ids")
+    if "retry_id" in event and (not isinstance(retry_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", retry_id)):
         raise ContractError("invalid_retry_id")
-    if (not isinstance(ids, list) or not 1 <= len(ids) <= MAX_RETRY_SOURCES
+    limit = MAX_PENDING_SOURCES if pending else MAX_RETRY_SOURCES
+    if "source_ids" in event and (not isinstance(ids, list) or not 1 <= len(ids) <= limit
             or any(type(i) is not int or not 0 < i < 2**63 for i in ids)
             or len(set(ids)) != len(ids)):
         raise ContractError("invalid_source_ids")
-    return retry_id, ids
+    return retry_id, ids, dry_run
+
+
+def _pending_skip(ocr):
+    """An old OCR timestamp alone cannot establish the age of a queue event."""
+    if "analysis_retry_id" in ocr:
+        return "already_attempted"
+    if "analysis_claim" in ocr or "analysis_error" in ocr:
+        return "busy_or_failed"
+    event = ocr.get("analysis_event")
+    if not isinstance(event, dict):
+        return "no_event"
+    if "pending" in event or "last_failure" in event:
+        return "not_published"
+    event_id = event.get("id")
+    if not isinstance(event_id, str) or not re.fullmatch(r"[a-f0-9]{24}", event_id):
+        return "invalid_event_id"
+    # Both OCR and backfill create these IDs with bson.ObjectId (UTC seconds).
+    created = datetime.fromtimestamp(int(event_id[:8], 16), timezone.utc)
+    if created > datetime.now(timezone.utc) - PENDING_MIN_AGE:
+        return "recent_event"
+    return None
 
 
 def _retryable(saved):
@@ -173,6 +208,9 @@ def run_one(db, source_id, mode, context, *, event_id=None, retry_id=None):
     if not ocr or "status" in ocr or ocr.get("model") != "page":
         return {**summary, "result": "ocr_not_ready"}
     retry = mode == "retry_failed"
+    pending = mode == "retry_pending"
+    if pending and (event_id is not None or not retry_id):
+        raise ContractError("invalid_retry_event")
     if retry:
         if event_id is not None or not retry_id:
             raise ContractError("invalid_retry_event")
@@ -194,6 +232,11 @@ def run_one(db, source_id, mode, context, *, event_id=None, retry_id=None):
                     "analysis_status": analysis_state(ocr)}
     elif "analysis" in ocr:
         return {**summary, "result": "already_analyzed", "analysis_status": analysis_state(ocr)}
+    if pending:
+        reason = _pending_skip(ocr)
+        if reason:
+            return {**summary, "result": reason}
+        event_id = ocr["analysis_event"]["id"]
     if event_id is not None and (ocr.get("analysis_event") or {}).get("id") != event_id:
         return {**summary, "result": "obsolete_event"}
     digest = ocr.get("source_sha256")
@@ -208,11 +251,16 @@ def run_one(db, source_id, mode, context, *, event_id=None, retry_id=None):
     if mode == "reparse":
         return _reparse(db, ocr, source)
 
-    pages = prepare_pages(ocr)
+    try:
+        pages = prepare_pages(ocr)
+    except ContractError as exc:
+        if pending and exc.code == "no_readable_text":
+            return {**summary, "result": exc.code}
+        raise
     if mode == "check":
         return {**summary, "result": "ready", "analysis_status": analysis_state(ocr), "pages": len(pages),
                 "characters": sum(len(p["text"]) for p in pages)}
-    if mode != "write" and not retry:
+    if mode != "write" and not (retry or pending):
         raise ContractError("invalid_mode")
     token = (getattr(context, "token", None) or {}).get("access_token")
     folder = getattr(context, "function_folder_id", None)
@@ -229,8 +277,17 @@ def run_one(db, source_id, mode, context, *, event_id=None, retry_id=None):
     reservation = {"analysis_claim": claim}
     if retry:
         snapshot.update(analysis={"$eq": previous}, analysis_event={"$exists": False})
+    if pending:
+        snapshot.update({"analysis_event.pending": {"$exists": False},
+                         "analysis_event.last_failure": {"$exists": False},
+                         "analysis_error": {"$exists": False}})
+    if retry or pending:
         reservation["analysis_retry_id"] = retry_id
-    acquire = {**snapshot, "$or": [{"analysis_claim": {"$exists": False}}, {"analysis_claim.until": {"$lte": now}}]}
+    if pending:
+        # A concurrent queue delivery, even one that just failed, takes precedence.
+        acquire = {**snapshot, "analysis_claim": {"$exists": False}, "analysis_retry_id": {"$exists": False}}
+    else:
+        acquire = {**snapshot, "$or": [{"analysis_claim": {"$exists": False}}, {"analysis_claim.until": {"$lte": now}}]}
     if retry:
         # Even if the worker times out after payment, replaying this batch skips this ID.
         acquire["analysis_retry_id"] = {"$ne": retry_id}
@@ -246,10 +303,11 @@ def run_one(db, source_id, mode, context, *, event_id=None, retry_id=None):
         analysis, usage = analyze(ocr, folder, iam_token=token)
         summary.update(tokens=usage["totalTokens"], documents=len(analysis["documents"]))
         clear = {"analysis_claim": "", "analysis_event": "", "analysis_error": ""}
-        if retry:
-            if analysis["status"] != "completed" or not analysis["documents"]:
-                return {**summary, "result": "previous_kept"}
+        if retry and (analysis["status"] != "completed" or not analysis["documents"]):
+            return {**summary, "result": "previous_kept"}
+        if retry or pending:
             snapshot["analysis_retry_id"] = retry_id
+        if retry or pending or "analysis_retry_id" in ocr:
             clear["analysis_retry_id"] = ""
         final = {**ocr, "analysis": analysis}
         for field in clear:
@@ -284,16 +342,73 @@ def run_one(db, source_id, mode, context, *, event_id=None, retry_id=None):
             db.ocr_results.update_one(owner, cleanup, upsert=False)
 
 
-def retry_batch(db, ids, retry_id, context, started):
+def preview_pending(db, ids, started):
+    """Read only metadata. The paid path checks the full OCR again before taking a lease."""
+    report = {"mode": "retry_pending", "dry_run": True, "eligible": 0, "eligible_pages": 0,
+              "source_ids": [], "skipped": {}, "truncated": False}
+    query = {"model": "page", "status": {"$exists": False}, "analysis": {"$exists": False},
+             "analysis_event.id": {"$exists": True}, "analysis_event.pending": {"$exists": False},
+             "analysis_claim": {"$exists": False}, "analysis_error": {"$exists": False},
+             "analysis_retry_id": {"$exists": False}}
+    if ids is not None:
+        query["_id"] = {"$in": ids}
+        report["skipped"] = {str(sid): "not_pending" for sid in ids}
+    rows = iter(db.ocr_results.aggregate([
+        {"$match": query}, {"$sort": {"_id": 1}},
+        {"$project": {"analysis_event": 1, "source_sha256": 1, "recognized_at": 1, "page_count": 1,
+                      "actual": {"$cond": [{"$isArray": "$pages"}, {"$size": "$pages"}, -1]}}},
+    ], maxTimeMS=30000))
+    while batch := list(islice(rows, MAX_PENDING_SOURCES)):
+        if report["eligible"] == MAX_PENDING_SOURCES or time.monotonic() - started >= RETRY_START_WINDOW:
+            report["truncated"] = True
+            break
+        keys = [r["_id"] for r in batch]
+        # Match the backfill filter without fetching text or per-word coordinates.
+        readable = {r["_id"] for r in db.ocr_results.find(
+            {"_id": {"$in": keys}, "$or": [{field: {"$regex": r"\S"}} for field in TEXT_FIELDS]},
+            {"_id": 1})}
+        hashes = {s["_id"]: s["file"].get("sha256") for s in
+                  db.sources.find({"_id": {"$in": keys}}, {"file.sha256": 1}) if isinstance(s.get("file"), dict)}
+        for row in batch:
+            if report["eligible"] == MAX_PENDING_SOURCES:
+                report["truncated"] = True
+                return report
+            sid, count, digest = row["_id"], row.get("page_count"), row.get("source_sha256")
+            if not isinstance(sid, int) or isinstance(sid, bool) or not 0 < sid < 2**63:
+                continue
+            reason = _pending_skip(row)
+            if not reason:
+                if (type(count) is not int or count < 1 or row["actual"] != count
+                        or not isinstance(row.get("recognized_at"), datetime)
+                        or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+                    reason = "incomplete_ocr"
+                elif hashes.get(sid) != digest:
+                    reason = "source_mismatch"
+                elif sid not in readable:
+                    reason = "no_readable_text"
+            if reason:
+                report["skipped"][str(sid)] = reason
+                continue
+            report["skipped"].pop(str(sid), None)
+            report["source_ids"].append(int(sid))
+            report["eligible"] += 1
+            report["eligible_pages"] += count
+    return report
+
+
+def retry_batch(db, ids, retry_id, context, started, *, mode="retry_failed"):
     """Run sequentially so that a manual batch does not fan out into concurrent paid calls."""
-    report = {"mode": "retry_failed", "selected": len(ids), "written": 0, "documents": 0,
+    report = {"mode": mode, "selected": len(ids), "written": 0, "documents": 0,
               "tokens": 0, "written_ids": [], "skipped": {}, "failed": {}, "remaining": []}
+    pending = mode == "retry_pending"
+    if pending:
+        report.update(dry_run=False, completed=0)
     for index, source_id in enumerate(ids):
         if time.monotonic() - started >= RETRY_START_WINDOW:
             report["remaining"] = ids[index:]
             break
         try:
-            row = run_one(db, source_id, "retry_failed", context, retry_id=retry_id)
+            row = run_one(db, source_id, mode, context, retry_id=retry_id)
         except ContractError as exc:
             report["failed"][str(source_id)] = exc.code
             # The cost of a failed call can be unknown. Stop on shared service failures.
@@ -306,9 +421,15 @@ def retry_batch(db, ids, retry_id, context, started):
             report["tokens"] = report["tokens"] + row["tokens"] if row["tokens"] is not None else None
         if row["written"]:
             report["written"] += 1
-            report["documents"] += row["documents"]
             report["written_ids"].append(source_id)
-        elif row["result"] in ("already_attempted", "not_retryable"):
+            if pending:
+                # Preserve even an unusable raw answer, but never count it as a success.
+                if row["analysis_status"] != "completed":
+                    report["failed"][str(source_id)] = "analysis_failed"
+                    continue
+                report["completed"] += 1
+            report["documents"] += row["documents"]
+        elif (pending and "tokens" not in row) or row["result"] in ("already_attempted", "not_retryable"):
             report["skipped"][str(source_id)] = row["result"]
         else:
             report["failed"][str(source_id)] = row["result"]
@@ -317,12 +438,14 @@ def retry_batch(db, ids, retry_id, context, started):
 
 def handler(event, context):
     try:
-        if isinstance(event, dict) and event.get("mode") == "retry_failed":
-            retry_id, ids = parse_retry(event)
+        if isinstance(event, dict) and event.get("mode") in ("retry_failed", "retry_pending"):
+            retry_id, ids, dry_run = parse_retry(event)
             started = time.monotonic()
             with _connect() as client:
-                return retry_batch(client[os.environ["ANALYZER_STOREDOC_DATABASE"]], ids,
-                                   retry_id, context, started)
+                db = client[os.environ["ANALYZER_STOREDOC_DATABASE"]]
+                if dry_run:
+                    return preview_pending(db, ids, started)
+                return retry_batch(db, ids, retry_id, context, started, mode=event["mode"])
         event_id = None
         if isinstance(event, dict) and "messages" in event:
             source_id, event_id = parse_message(event)

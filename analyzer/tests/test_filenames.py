@@ -12,6 +12,7 @@ class FilenameTests(unittest.TestCase):
     def test_document_types_guide_matches_catalog(self):
         guide = (Path(__file__).resolve().parents[1] / "DOCUMENT_TYPES.md").read_text(encoding="utf-8")
         for code, group in CATEGORIES.items():
+            self.assertIn(f'| {group["label"]} | `{code}` | {len(group["types"])} |', guide)
             section = guide.split(f'## {group["label"]} (`{code}`)', 1)[1].split("\n## ", 1)[0]
             rows = [line for line in section.splitlines() if line.startswith("| ") and "`" in line]
             self.assertCountEqual(rows, [f"| {label} | `{kind}` |" for kind, label in group["types"].items()])
@@ -25,13 +26,22 @@ class FilenameTests(unittest.TestCase):
 
     def test_category_map(self):
         kinds = [t for group in CATEGORIES.values() for t in group["types"]]
-        self.assertEqual(len(CATEGORIES), 10)
+        self.assertEqual(len(CATEGORIES), 13)
         self.assertEqual(len(kinds), len(set(kinds)))
-        self.assertEqual(len(kinds), 66)
+        self.assertEqual(len(kinds), 81)
         self.assertEqual(CATEGORY_BY_TYPE["staff_schedule"], "hr")
         self.assertEqual(CATEGORY_BY_TYPE["license"], "permits")
         self.assertEqual(CATEGORY_BY_TYPE["letter"], "correspondence")
         self.assertEqual(CATEGORY_BY_TYPE["charter"], "administration")
+
+    def test_personal_filenames_only_use_the_catalog_label_and_suffix(self):
+        for kind, label in CATEGORIES["personal_documents"]["types"].items():
+            with self.subTest(kind=kind):
+                fields = self.doc | {"type": kind, "title": "Образец № 0000", "counterparty": "Тестовое имя"}
+                doc = build_analysis(9, {"documents": [fields]}, self.pages)["documents"][0]
+                self.assertEqual(doc["filename"], f"{label} — S9-P1-2 — 2026-12-14.pdf")
+                self.assertEqual(doc["title"], fields["title"])
+                self.assertEqual(doc["counterparty"], fields["counterparty"])
 
     def test_enrichment(self):
         before = deepcopy(self.answer)

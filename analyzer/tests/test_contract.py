@@ -49,6 +49,24 @@ class ContractTests(unittest.TestCase):
             self.assertEqual(set(schema["required"]), set(schema["properties"]))
         self.assertEqual(document["properties"]["type"]["enum"], [*DOCUMENT_TYPES, None])
 
+    def test_extended_catalog_category_and_default_filename(self):
+        examples = {
+            "education": ("safety_briefing_log", "attendance_log", "exam_admission_sheet",
+                          "certificate_issuance_sheet", "certificate_register", "group_cover_sheet"),
+            "personal_documents": ("passport", "snils", "identity_card"),
+            "travel": ("boarding_pass", "itinerary_receipt", "emd_receipt"),
+            "service_materials": ("signature_image", "logo", "technical_attachment"),
+        }
+        for category, kinds in examples.items():
+            for kind in kinds:
+                with self.subTest(kind=kind):
+                    item = self.contract | {"type": kind, "title": None}
+                    result = build_analysis(8, {"documents": [item]}, self.pages)
+                    doc = result["documents"][0]
+                    self.assertEqual((doc["type"], doc["category"]), (kind, category))
+                    self.assertNotEqual(doc["title"], "Документ")
+                    self.assertEqual(doc["filename"], f'{doc["title"]} — S8-P1-2 — Без даты.pdf')
+
     def test_model_ranges_preserved_without_rejecting_other_documents(self):
         for first, last in ((0, 2), (2, 2), (1, 0), (1, 1), (1, 3), (1, 4), (1, 2.0)):
             self.contract.update({"from": first, "to": last})
