@@ -9,8 +9,9 @@ from datetime import datetime, timedelta, timezone
 from itertools import islice
 from pathlib import Path
 
-from analyzer_core.ai_studio import analyze, prepare_pages, result_status
+from analyzer_core.ai_studio import MODEL, analyze, prepare_pages, result_status
 from analyzer_core.contract import ContractError, build_analysis, decode_answer
+from analyzer_core.reclassify import classify, select_targets, update_types
 
 BSON_LIMIT = 16 * 1024 * 1024
 CLAIM_DURATION = timedelta(minutes=4)
@@ -436,8 +437,166 @@ def retry_batch(db, ids, retry_id, context, started, *, mode="retry_failed"):
     return report
 
 
+def _parse_untyped(event):
+    dry_run = event.get("dry_run", True)
+    ids = event.get("source_ids")
+    if type(dry_run) is not bool or set(event) - {"mode", "dry_run", "source_ids"}:
+        raise ContractError("invalid_retry_event")
+    if "source_ids" in event or not dry_run:
+        if (not isinstance(ids, list) or not 1 <= len(ids) <= 50
+                or any(type(i) is not int or not 0 < i < 2**63 for i in ids) or len(set(ids)) != len(ids)):
+            raise ContractError("invalid_source_ids")
+    return ids, dry_run
+
+
+def _type_input(db, ocr):
+    if not ocr:
+        raise ContractError("not_found")
+    targets, empty = select_targets(ocr)
+    digest = ocr.get("source_sha256")
+    if (type(ocr["_id"]) is not int or not 0 < ocr["_id"] < 2**63
+            or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+            or not isinstance(ocr.get("recognized_at"), datetime)):
+        raise ContractError("invalid_ocr_metadata")
+    source = {"_id": ocr["_id"], "file.sha256": digest}
+    if targets and not db.sources.find_one(source, {"_id": 1}):
+        raise ContractError("source_mismatch")
+    return targets, empty, source
+
+
+def preview_untyped(db, ids, started):
+    report = {"mode": "retry_untyped", "dry_run": True, "eligible": 0, "eligible_documents": 0,
+              "eligible_pages": 0, "no_readable_text": 0, "source_ids": [], "skipped": {}, "truncated": False}
+    query = {"analysis.documents": {"$elemMatch": {"type": {"$in": [None, "other"]}}},
+             "analysis_type_retry": {"$exists": False}}
+    if ids is not None:
+        query = {"_id": {"$in": ids}}
+        report["skipped"] = {str(sid): "not_found" for sid in ids}
+    for ocr in db.ocr_results.find(query):
+        if report["eligible"] >= 50 or time.monotonic() - started >= RETRY_START_WINDOW:
+            report["truncated"] = True
+            break
+        sid = ocr["_id"]
+        try:
+            targets, empty, _ = _type_input(db, ocr)
+        except ContractError as exc:
+            report["skipped"][str(sid)] = exc.code
+            continue
+        report["no_readable_text"] += empty
+        if not targets:
+            report["skipped"][str(sid)] = "no_readable_text" if empty else "already_typed"
+            continue
+        report["skipped"].pop(str(sid), None)
+        report["source_ids"].append(sid)
+        report["eligible"] += 1
+        report["eligible_documents"] += len(targets)
+        report["eligible_pages"] += sum(len(t["pages"]) for t in targets)
+    report["source_ids"].sort()
+    return report
+
+
+def _classify_one(db, ocr, source, targets, folder, token):
+    # Mark before the paid request. A timed-out call may have been billed.
+    snapshot = {**_ocr_snapshot(ocr), "analysis": {"$eq": ocr["analysis"]},
+                "analysis_event": {"$exists": False}}
+    now = datetime.now(timezone.utc)
+    claim = {"id": secrets.token_hex(12), "until": now + CLAIM_DURATION}
+    attempt = {"status": "started", "started_at": now, "model": MODEL,
+               "ids": [target["id"] for target in targets]}
+    acquired = db.ocr_results.find_one_and_update(
+        {**snapshot, "analysis_claim": {"$exists": False}, "analysis_type_retry": {"$exists": False}},
+        {"$set": {"analysis_claim": claim, "analysis_type_retry": attempt}}, projection={"_id": 1}, upsert=False)
+    if acquired is None:
+        raise ContractError("busy_or_changed")
+
+    owner = {"_id": ocr["_id"], "analysis_claim.id": claim["id"], "analysis_type_retry.status": "started"}
+    error = "analysis_exception"
+    try:
+        response = classify(folder, token, targets)
+        docs, previous = update_types(ocr, targets, response)
+        status = "failed" if docs is None else "completed"
+        record = {**attempt, **response, "status": status, "previous": previous}
+        changes = {"analysis_type_retry": record}
+        final = {**ocr, **changes}
+        if previous:
+            changes["analysis.documents"] = docs
+            final["analysis"] = {**ocr["analysis"], "documents": docs}
+        if _bson_size(final) > BSON_LIMIT:
+            raise ContractError("analysis_too_large")
+        if not db.sources.find_one(source, {"_id": 1}):
+            raise ContractError("source_changed")
+        updated = db.ocr_results.update_one({**snapshot, **owner},
+            {"$set": changes, "$unset": {"analysis_claim": ""}}, upsert=False)
+        if updated.matched_count != 1:
+            raise ContractError("snapshot_changed")
+        error = None
+        return status, len(previous), response["usage"]["totalTokens"]
+    except ContractError as exc:
+        error = exc.code
+        raise
+    finally:
+        if error:
+            db.ocr_results.update_one(owner, {"$unset": {"analysis_claim": ""},
+                "$set": {"analysis_type_retry.status": "failed", "analysis_type_retry.error": error}}, upsert=False)
+
+
+def retry_untyped(db, ids, context, started):
+    token = (getattr(context, "token", None) or {}).get("access_token")
+    folder = getattr(context, "function_folder_id", None)
+    if not token or not folder:
+        raise ContractError("missing_function_identity")
+    report = {"mode": "retry_untyped", "dry_run": False, "selected": len(ids), "written": 0,
+              "reclassified": 0, "unchanged": 0, "no_readable_text": 0, "tokens": 0,
+              "written_ids": [], "skipped": {}, "failed": {}, "remaining": []}
+    for i, sid in enumerate(ids):
+        if time.monotonic() - started >= RETRY_START_WINDOW:
+            report["remaining"] = ids[i:]
+            break
+        ocr = db.ocr_results.find_one({"_id": sid})
+        try:
+            targets, empty, source = _type_input(db, ocr)
+        except ContractError as exc:
+            report["skipped"][str(sid)] = exc.code
+            continue
+        report["no_readable_text"] += empty
+        if not targets:
+            report["skipped"][str(sid)] = "no_readable_text" if empty else "already_typed"
+            continue
+        try:
+            status, count, tokens = _classify_one(db, ocr, source, targets, folder, token)
+        except ContractError as exc:
+            if exc.code == "busy_or_changed":
+                report["skipped"][str(sid)] = exc.code
+                continue
+            report["failed"][str(sid)] = exc.code
+            report["tokens"] = None
+            if exc.code.startswith(("http_", "network_error_")) or exc.code == "invalid_credential":
+                report["remaining"] = ids[i+1:]
+                break
+            continue
+        if report["tokens"] is not None:
+            report["tokens"] = report["tokens"] + tokens if tokens is not None else None
+        if status != "completed":
+            report["failed"][str(sid)] = "unusable_reply"
+            continue
+        report["unchanged"] += len(targets) - count
+        if count:
+            report["written"] += 1
+            report["written_ids"].append(sid)
+            report["reclassified"] += count
+    return report
+
+
 def handler(event, context):
     try:
+        if isinstance(event, dict) and event.get("mode") == "retry_untyped":
+            ids, dry_run = _parse_untyped(event)
+            started = time.monotonic()
+            with _connect() as client:
+                db = client[os.environ["ANALYZER_STOREDOC_DATABASE"]]
+                if dry_run:
+                    return preview_untyped(db, ids, started)
+                return retry_untyped(db, ids, context, started)
         if isinstance(event, dict) and event.get("mode") in ("retry_failed", "retry_pending"):
             retry_id, ids, dry_run = parse_retry(event)
             started = time.monotonic()

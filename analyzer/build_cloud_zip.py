@@ -11,6 +11,7 @@ FILES = (
     "analyzer_core/ai_studio.py",
     "analyzer_core/contract.py",
     "analyzer_core/filenames.py",
+    "analyzer_core/reclassify.py",
     "analyzer_core/document_types.json",
 )
 
