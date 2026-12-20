@@ -1,0 +1,4 @@
+-r requirements-pilot.txt
+pymongo==4.20.3
+boto3==1.44.23
+botocore==1.44.23
