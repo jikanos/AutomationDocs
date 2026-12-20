@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pypdfium2 as pdfium
 from PIL import Image, ImageDraw, ImageFont
-from pypdf import PdfReader
+from pypdf import PdfReader, PdfWriter
+from pypdf.generic import DictionaryObject, NameObject, NumberObject, StreamObject
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen.canvas import Canvas
 
@@ -50,6 +51,45 @@ def _example(font, extra=None):
         canvas.showPage()
     canvas.save()
     return data.getvalue(), pages
+
+
+def _rotated_scan(source, degrees, *, comment=False):
+    """Turn the displayed pixels back into native scan coordinates before setting /Rotate."""
+    writer = PdfWriter()
+    writer.add_metadata({"/Title": "discard_me"})
+    streams = []
+    for page in PdfReader(BytesIO(source)).pages:
+        image = page.images[0].image.rotate(degrees, expand=True)
+        jpeg = BytesIO()
+        image.save(jpeg, "JPEG", quality=95)
+        data = jpeg.getvalue()
+        if comment:
+            # Legal COM segment after the compressed scan, before EOI.
+            data = data[:-2] + b"\xff\xfe\x00\x0cdiscard_me" + data[-2:]
+        streams.append(data)
+        obj = StreamObject()
+        obj.set_data(streams[-1])
+        obj.update({
+            NameObject("/Type"): NameObject("/XObject"),
+            NameObject("/Subtype"): NameObject("/Image"),
+            NameObject("/Filter"): NameObject("/DCTDecode"),
+            NameObject("/ColorSpace"): NameObject("/DeviceRGB"),
+            NameObject("/BitsPerComponent"): NumberObject(8),
+            NameObject("/Width"): NumberObject(image.width),
+            NameObject("/Height"): NumberObject(image.height),
+        })
+        w, h = image.width // 2, image.height // 2
+        out = writer.add_blank_page(w, h)
+        out.rotation = degrees
+        out["/Resources"][NameObject("/XObject")] = DictionaryObject({
+            NameObject("/Im0"): writer._add_object(obj)
+        })
+        ops = StreamObject()
+        ops.set_data(f"q {w} 0 0 {h} 0 0 cm /Im0 Do Q".encode("ascii"))
+        out[NameObject("/Contents")] = writer._add_object(ops)
+    data = BytesIO()
+    writer.write(data)
+    return data.getvalue(), streams
 
 
 def _pixels(data, index):
@@ -150,10 +190,67 @@ class PdfPilotTest(unittest.TestCase):
             list(render_drafts(after, self.source, self.font,
                                expected_revision_id=before.analysis_revision_id))
 
-    def test_existing_text_annotations_rotation(self):
+    def test_rotation_and_jpeg_preservation(self):
+        annotation = self.pages[1]
+        annotation["rotate"] = annotation.pop("angle")
+        words = annotation["blocks"][0]["lines"][0]["words"]
+        # One box runs clockwise, the other counterclockwise from the same corner.
+        vertices = words[0]["boundingBox"]["vertices"]
+        vertices[1:] = reversed(vertices[1:])
+        for degrees in (0, 90, 180, 270):
+            with self.subTest(rotation=degrees):
+                source, streams = _rotated_scan(self.source, degrees)
+                output = build_pdf(source, self.pages, 2, 2, self.font)
+                page = PdfReader(BytesIO(output), strict=True).pages[0]
+                self.assertEqual(page.rotation, degrees)
+                self.assertEqual(page.extract_text().split(), ["Второй", "лист"])
+                self.assertEqual(_pixels(output, 0), _pixels(source, 1))
+                objects = page["/Resources"]["/XObject"]
+                self.assertEqual(len(objects), 1)
+                # Compare JPEG bytes after decoding any outer ASCII85 wrapper.
+                self.assertEqual(next(iter(objects.values())).get_object().get_data(), streams[1])
+                self.assertNotIn(b"discard_me", output)
+                with pdfium.PdfDocument(output) as doc:
+                    self.assertEqual(len(doc), 1)
+                    rendered = doc[0]
+                    text = rendered.get_textpage()
+                    bitmap = rendered.render(scale=2)
+                    self.assertEqual((bitmap.width, bitmap.height), (320, 200))
+                    mapper = bitmap.get_posconv(rendered)
+                    for word in words:
+                        a, _, b, _ = word["boundingBox"]["vertices"]
+                        x1, y1 = mapper.to_page(int(a["x"]), int(a["y"]))
+                        x2, y2 = mapper.to_page(int(b["x"]), int(b["y"]))
+                        rect = min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)
+                        self.assertEqual(text.get_text_bounded(*rect).strip(), word["text"])
+                        self.assertIsNotNone(text.search(word["text"]).get_next())
+
+    def test_jpeg_comment_is_not_copied(self):
+        source, streams = _rotated_scan(self.source, 270, comment=True)
+        self.assertIn(b"discard_me", streams[1])
+        output = build_pdf(source, self.pages, 2, 2, self.font)
+        page = PdfReader(BytesIO(output), strict=True).pages[0]
+        objects = page["/Resources"]["/XObject"]
+        image = next(iter(objects.values())).get_object()
+        self.assertNotIn(b"discard_me", image.get_data())
+        self.assertEqual(page.rotation, 270)
+        self.assertEqual(page.extract_text().split(), ["Второй", "лист"])
+
+    def test_distorted_and_duplicate_vertices(self):
+        pts = self.pages[1]["blocks"][0]["lines"][0]["words"][0]["boundingBox"]["vertices"]
+        for bad in (dict(pts[1], y=int(pts[1]["y"]) + 1), pts[0]):
+            pts[1] = bad
+            with self.assertRaisesRegex(ValueError, "invalid_box"):
+                self.build()
+
+    def test_ocr_rotation_is_independent_of_pdf_rotation(self):
+        self.pages[1]["rotate"] = "ANGLE_270"
+        with self.assertRaisesRegex(ValueError, "unsupported_ocr"):
+            self.build()
+
+    def test_existing_text_annotations(self):
         for op in [lambda c: c.drawString(2, 4, "text"),
-                   lambda c: c.textAnnotation("note", Rect=(5, 5, 10, 10)),
-                   lambda c: c.setPageRotation(90)]:
+                   lambda c: c.textAnnotation("note", Rect=(5, 5, 10, 10))]:
             self.source, self.pages = _example(self.font, op)
             with self.assertRaisesRegex(ValueError, "unsupported_page"):
                 self.build()
